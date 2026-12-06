@@ -1,0 +1,8 @@
+[{
+  "relation": ["delegate_permission/common.handle_all_urls"],
+  "target": {
+    "namespace": "android_app",
+    "package_name": "com.floriansauve.dronescantool",
+    "sha256_cert_fingerprints": ["1D:44:98:B8:A6:6C:47:1C:0F:F8:27:0F:FF:46:0A:75:BF:EF:C9:B2:C6:9A:0F:3D:66:67:85:5E:95:AB:96:BD"]
+  }
+}]

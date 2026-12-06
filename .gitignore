@@ -1,1 +1,24 @@
 .DS_Store
+
+# Identifiants locaux (FTP, etc.) — jamais dans l'historique git.
+local/
+
+# APK signing key — never commit (losing it means losing the app's identity
+# for future updates; leaking it lets anyone sign updates as us).
+android/android.keystore
+android/keystore.pass.txt
+android/app/build/
+android/.gradle/
+android/build/
+
+# Binaires Android générés (l'APK est servi par le site, pas par git)
+android/*.apk
+android/*.aab
+android/*.idsig
+
+
+# Sorties de compilation arduino-cli (compile -e)
+firmware/*/build/
+
+# Archives des conversations Claude Code (exportées à chaque commit par le hook post-commit) — jamais sur GitHub.
+conversations/
