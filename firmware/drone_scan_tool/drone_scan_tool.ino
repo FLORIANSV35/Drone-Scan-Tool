@@ -1,60 +1,45 @@
 /*
- * RX5808 Spectrum Analyzer + Sniffer Balises Drone — V3
- * ESP32-S3 DevKit
+ * Sniffer de balises drone + récepteur ESP32-C5 — ESP32-S3
  *
- * Scan spectre 5.8GHz (RX5808 SPI bit-bang) en parallèle avec
- * détection des balises drone DGAC France + EU Remote ID (F3411-22a).
- *
- * Sortie série mixte :
- *   5658:123          → mesure RSSI (fréquence:valeur)
- *   EOS               → fin d'un sweep complet
- *   BOOT:...          → infos au démarrage
- *   ACK:...           → acquittement commande
- *   DIAG:...          → diagnostic RSSI
+ * Détection des balises drone DGAC France + EU Remote ID (F3411-22a) en WiFi
+ * 2,4 GHz (mode promiscuous), et lien UART avec un récepteur ESP32-C5 « C5MK »
+ * qui mesure le signal en 5,8 GHz (voir C5Link.h) : balayage de bande pour la vue
+ * « Scanner », ou signal des pilotes pour le Laptimer. Plus de RX5808.
+ * Tout est relayé à l'appli web par Bluetooth (et USB) en texte :
+ *   5658:123          → mesure du balayage (fréquence:valeur), puis EOS en fin de balayage
+ *   R,<ms>,<v0>..<v7> → pic de signal des 8 pilotes (voir C5Link.h)
  *   {"id":...}        → balise drone détectée / mise à jour (JSON)
  *   {"event":"timeout","id":"..."} → balise expirée (JSON)
+ *   BOOT:...          → infos au démarrage
+ *   ACK:...           → acquittement de commande
  *
- * Commandes série :
- *   STEP:1/2/5        → résolution scan
- *   SCALE:min,max     → échelle Y
- *   FOCUS:XXXX        → mode focus bandes
- *   FOCUS:OFF         → scan normal
- *   DIAG              → diagnostic RSSI
- *   BACKPACK:PHRASE:<texte> → définit la bind phrase (stockée sur l'ESP, voir plus bas)
- *   BACKPACK:PHRASE?  → relit la bind phrase stockée sur l'ESP
- *   MODE:BACKPACK     → bascule en mode RotorHazard Timer Backpack (reboot)
- *   SCANAPP:HELLO     → envoyé par l'appli web à la connexion (auto-détection)
+ * Commandes (série ou Bluetooth) :
+ *   STEP:1/2/5, RANGE:min,max, FOCUS:XXXX|OFF, SCALE:min,max, CAL:...  (balayage)
+ *   C5:PILOTS:f0,..,f7 / C5:OFF / C5:GAIN:n / C5:RATE:ms / C5:STATUS?   (C5Link.h)
+ *   BLE:PHY:1M|2M|CODED, BLE:PHY?        → PHY Bluetooth (BleUart.h)
+ *   SCANAPP:HELLO                        → envoyé par l'appli web à la connexion
  *
  * Protocoles drone :
  *   DGAC France (arrêté 27/12/2019, OUI 6A:5C:35)
  *   EU Remote ID ASTM F3411-22a (OUI FA:0B:BC, subtype 0x0D)
  *   EU Remote ID ASTM F3411-19 legacy (OUI 5F:04:01)
  *
- * Mode RotorHazard Timer Backpack :
- *   Ce même firmware peut aussi faire office de backpack de chronométrage
- *   ELRS (pont série USB <-> ESP-NOW vers les backpacks VRx des pilotes).
- *   Le sniffer de balises drone tourne aussi dans ce mode, partagé dans le
- *   temps avec l'ESP-NOW sur l'unique radio 2.4GHz (voir coexistUpdate()
- *   dans TimerBackpack.cpp) — seul le sweep RX5808 s'arrête, faute de canal
- *   série pour en afficher le résultat pendant que RotorHazard l'occupe.
- *   MODE:BACKPACK bascule et redémarre dans ce mode (460800 bauds, MSP) ;
- *   une fois basculé, ça reste en mode backpack même après débranchage,
- *   jusqu'à bascule explicite (voir TimerBackpack.h pour pourquoi).
- *   Une fois dedans : BACKPACK:BIND (appairage ESP-NOW sans phrase) et
- *   "MODE:SCAN" en série, ou bouton BOOT maintenu 1,5s, pour revenir.
+ * Le backpack de chronométrage (OSD du Laptimer dans les lunettes, switch
+ * DVR-REC) vit sur un ESP32-C3 à part, voir ../backpack_c3/.
  */
 
 #include "config.h"
-#include "TimerBackpack.h"
 #include "BleUart.h"
+#include "C5Link.h"
+#include "RidFrames.h"
+#include "IntBackpack.h"
 #include <Preferences.h>
 #include <WiFi.h>
 #include "esp_wifi.h"
 
-// Partout dans CE fichier (scan mode uniquement — TimerBackpack.cpp garde
-// le vrai Serial pour RotorHazard/MSP, voir BleUart.h), Serial.xxx devient
-// IO.xxx : même protocole texte, mais aussi diffusé en BLE pour l'APK
-// Android, qui n'a pas Web Serial. Doit venir après tous les #include.
+// Partout dans CE fichier, Serial.xxx devient IO.xxx : même protocole texte,
+// mais aussi diffusé en BLE pour l'APK Android, qui n'a pas Web Serial.
+// Doit venir après tous les #include.
 #define Serial IO
 
 // ═══════════════════════════════════════════════
@@ -62,24 +47,20 @@
 // ═══════════════════════════════════════════════
 
 Preferences prefs;
-bool g_backpackMode = false; // mode RotorHazard Timer Backpack actif (voir setup/loop)
 
+// Réglages du scanner (vue « Scanner » de l'appli), mémorisés en flash.
 uint16_t savedScaleMin = 0;
 uint16_t savedScaleMax = 0;
 bool     scaleValid    = false;
-int16_t  calOffsets[8] = {0,0,0,0,0,0,0,0};
+int16_t  calOffsets[8] = {0,0,0,0,0,0,0,0}; // calibration par canal : héritée du RX5808, mémorisée mais sans effet sur le C5
 bool     calValid      = false;
-
-uint16_t freqTable[MAX_FREQ];
-uint16_t numFreq  = 0;
 uint8_t  freqStep = DEFAULT_FREQ_STEP;
 bool     focusMode = false;
-uint16_t rangeMin = FMIN;   // plage de sweep (modifiable via RANGE:)
+uint16_t focusCount = 0;
+uint16_t rangeMin = FMIN;   // plage de balayage (modifiable via RANGE:)
 uint16_t rangeMax = FMAX;
 
-char    cmdBuf[80]; // "BACKPACK:PHRASE:" (16) + phrase up to 63 chars
-uint8_t cmdLen = 0;
-
+// Bandes (FOCUS:XXXX sélectionne des canaux de ces bandes) : R, B, E, F, A, DJI O3, DJI Vista, DJI O4
 const uint16_t CHAN_FREQS[8][8] = {
   {5658,5695,5732,5769,5806,5843,5880,5917}, // Raceband
   {5733,5752,5771,5790,5809,5828,5847,5866}, // Band B
@@ -91,14 +72,24 @@ const uint16_t CHAN_FREQS[8][8] = {
   {5658,5695,5732,5769,5806,5843,5880,5917}, // DJI O4 Race
 };
 
+uint8_t hexNibble(char c) {
+  if (c>='0'&&c<='9') return c-'0';
+  if (c>='A'&&c<='F') return c-'A'+10;
+  if (c>='a'&&c<='f') return c-'a'+10;
+  return 0;
+}
+
+char    cmdBuf[240];   // LAPTIMER:OSD:<phrase>|<texte> peut dépasser 80 caractères
+uint8_t cmdLen = 0;
+
+
 // ═══════════════════════════════════════════════
 //  SNIFFER DRONE — OUI / types
 // ═══════════════════════════════════════════════
 
 static const uint8_t DGAC_OUI[3]    = {0x6A, 0x5C, 0x35};
 static const uint8_t DGAC_VS_TYPE   = 0x01;
-static const uint8_t ASTM_OUI_V2[3] = {0xFA, 0x0B, 0xBC};
-static const uint8_t ASTM_SUBTYPE   = 0x0D;
+// (OUI FA:0B:BC / type 0x0D des balises ASTM et trames NAN : voir RidFrames.h)
 static const uint8_t ASTM_OUI_V1[3] = {0x5F, 0x04, 0x01};
 
 static const char* UA_TYPE_STR[] = {
@@ -193,9 +184,9 @@ inline uint32_t u32le(const uint8_t *p) {
 inline uint16_t u16le(const uint8_t *p) { return (uint16_t)(p[0]|(p[1]<<8)); }
 
 inline float eu_alt(const uint8_t *p) {
-  uint16_t raw = u16le(p);
-  if (raw == 0xFFFF) return -9999.0f;
-  return raw * 0.5f - 1000.0f;
+  float m;
+  if (!ridAltitudeM(u16le(p), &m)) return -9999.0f;   // inconnue : brut = 0 (−1000 m) selon OpenDroneID
+  return m;
 }
 inline double eu_coord(const uint8_t *p) { return i32le(p) / 1e7; }
 
@@ -253,17 +244,18 @@ void process_dgac(const uint8_t *tlv, uint8_t len, int rssi) {
     if (p+l>len) break;
     const uint8_t *v=&tlv[p];
     switch(t) {
-      case 0x01: if(l&&v[0]==1) v01=1; break;
+      // Tailles de l'arrêté du 27/12/2019 (annexe II) : on ignore un champ trop court au lieu de lire au-delà.
+      case 0x01: if(l>=1&&v[0]==1) v01=1; break;
       case 0x02: safecopy(id,  v,l,32); v02=1; break;
       case 0x03: safecopy(idc, v,l,32); v03=1; break;
-      case 0x04: lat  = i32be(v)/100000.0; v04=1; break;
-      case 0x05: lon  = i32be(v)/100000.0; v05=1; break;
-      case 0x06: alt  = i16be(v); v06=1; break;
-      case 0x07: haut = i16be(v); v07=1; break;
-      case 0x08: hl   = i32be(v)/100000.0; v08=1; break;
-      case 0x09: ho   = i32be(v)/100000.0; v09=1; break;
-      case 0x0A: vit  = v[0]; v0A=1; break;
-      case 0x0B: cap  = u16be(v); v0B=1; break;
+      case 0x04: if(l>=4){ lat  = i32be(v)/100000.0; v04=1; } break;
+      case 0x05: if(l>=4){ lon  = i32be(v)/100000.0; v05=1; } break;
+      case 0x06: if(l>=2){ alt  = i16be(v); v06=1; } break;
+      case 0x07: if(l>=2){ haut = i16be(v); v07=1; } break;
+      case 0x08: if(l>=4){ hl   = i32be(v)/100000.0; v08=1; } break;
+      case 0x09: if(l>=4){ ho   = i32be(v)/100000.0; v09=1; } break;
+      case 0x0A: if(l>=1){ vit  = v[0]; v0A=1; } break;
+      case 0x0B: if(l>=2){ cap  = u16be(v); v0B=1; } break;
     }
     p+=l;
   }
@@ -330,16 +322,16 @@ void parse_eurid_msg(BaliseDGAC &b, const uint8_t *msg, uint8_t msg_len) {
     case 0x1: { // Location / Vector
       uint8_t flags   = msg[1];
       b.eu_op_status  = (flags >> 4) & 0x0F;
-      uint8_t ew      = (flags >> 2) & 0x01;
-      uint8_t sp_mult = (flags >> 1) & 0x01;
+      bool ew      = ridWestSegment(flags);   // bit 1 (et non 2, qui est le type de hauteur)
+      bool sp_mult = ridSpeedMult(flags);     // bit 0
       uint8_t dir_raw = msg[2];
       if (dir_raw <= 180) b.cap = (uint16_t)(dir_raw + (ew ? 180 : 0));
       uint8_t spd_raw = msg[3];
       if (spd_raw != 255) {
-        float spd = sp_mult ? ((spd_raw + 255) * 0.75f) : (spd_raw * 0.25f);
+        float spd = ridSpeedMs(spd_raw, sp_mult);
         b.vit = (uint8_t)min(spd, 255.0f);
       }
-      b.speed_v = (int8_t)msg[4];
+      if (ridVSpeedValid((int8_t)msg[4])) b.speed_v = (int8_t)msg[4];   // 63 = inconnue
       double lat = eu_coord(&msg[5]);
       double lon = eu_coord(&msg[9]);
       if (lat >= -90 && lat <= 90 && lon >= -180 && lon <= 180) { b.lat=lat; b.lon=lon; }
@@ -403,7 +395,7 @@ void process_eurid(const uint8_t *p, uint8_t len, const uint8_t *mac, int rssi) 
   if (msg_type == 0xF) {
     if (len < 3) return;
     uint8_t msg_size = p[1], msg_count = p[2];
-    if (msg_size != 25) return;
+    if (msg_size != 25 || msg_count == 0 || msg_count > 9) return;   // 9 messages au plus dans un paquet
     for (int i = 0; i < msg_count; i++) {
       uint8_t offset = 3 + i * 25;
       if (offset + 25 > len) break;
@@ -460,15 +452,36 @@ void process_eurid(const uint8_t *p, uint8_t len, const uint8_t *mac, int rssi) 
 //  WIFI CALLBACK — IRAM (ultra-léger, pas de Serial ici)
 // ═══════════════════════════════════════════════
 
+// Pousse un paquet dans la file (appelé depuis le callback Wi-Fi).
+static inline void pushPacket(uint8_t proto, const uint8_t *payload, size_t plen, int rssi, const uint8_t *mac) {
+  if (plen == 0 || plen > PKT_BUF_SIZE || queueFull()) return;
+  uint8_t slot = pktHead;
+  pktQueue[slot].len   = (uint8_t)plen;
+  pktQueue[slot].rssi  = (int8_t)rssi;
+  pktQueue[slot].proto = proto;
+  memcpy(pktQueue[slot].data, payload, plen);
+  if (proto == 1 && mac) memcpy(pktQueue[slot].mac, mac, 6);
+  pktHead = (pktHead+1) % PKT_QUEUE_LEN;
+}
+
 extern "C" void IRAM_ATTR wifi_sniffer_cb(void *buf, wifi_promiscuous_pkt_type_t type) {
   if (type != WIFI_PKT_MGMT) return;
   const wifi_promiscuous_pkt_t *pkt = (wifi_promiscuous_pkt_t*)buf;
   const uint8_t *f = pkt->payload;
-  if ((f[0] & 0xF0) != 0x80) return; // beacon uniquement
+  const size_t flen = pkt->rx_ctrl.sig_len;
   int rssi = pkt->rx_ctrl.rssi;
+
+  // Trame d'action NAN (Wi-Fi Aware) : l'autre façon d'émettre le Remote ID EU (voir RidFrames.h).
+  if ((f[0] & 0xFC) == 0xD0) {
+    const uint8_t *pack, *mac; size_t plen;
+    if (ridNanAction(f, flen, &pack, &plen, &mac)) pushPacket(1, pack, plen, rssi, mac);
+    return;
+  }
+
+  if ((f[0] & 0xF0) != 0x80) return; // sinon : balise uniquement
   const uint8_t *src_mac = f + 10;
   const uint8_t *ies = f + 36;
-  const uint8_t *end = f + pkt->rx_ctrl.sig_len;
+  const uint8_t *end = f + flen;
 
   while (ies + 2 <= end) {
     uint8_t ie_id = ies[0], ie_len = ies[1];
@@ -476,26 +489,13 @@ extern "C" void IRAM_ATTR wifi_sniffer_cb(void *buf, wifi_promiscuous_pkt_type_t
     if (v + ie_len > end) break;
 
     if (ie_id == 0xDD && ie_len >= 4) {
-      uint8_t proto = 0xFF;
-      const uint8_t *payload = nullptr;
-      uint8_t plen = 0;
-
+      const uint8_t *pack; size_t plen;
       if (ie_len >= 5 && !memcmp(v, DGAC_OUI, 3) && v[3] == DGAC_VS_TYPE)
-        { proto=0; payload=v+4; plen=ie_len-4; }
-      else if (ie_len >= 5 && !memcmp(v, ASTM_OUI_V2, 3) && v[3] == ASTM_SUBTYPE)
-        { proto=1; payload=v+4; plen=ie_len-4; }
+        pushPacket(0, v+4, ie_len-4, rssi, nullptr);
+      else if (ridBeaconIe(v, ie_len, &pack, &plen))        // balise ASTM : OUI + type + COMPTEUR + paquet
+        pushPacket(1, pack, plen, rssi, src_mac);
       else if (!memcmp(v, ASTM_OUI_V1, 3))
-        { proto=1; payload=v+3; plen=ie_len-3; }
-
-      if (proto != 0xFF && plen > 0 && plen <= PKT_BUF_SIZE && !queueFull()) {
-        uint8_t slot = pktHead;
-        pktQueue[slot].len   = plen;
-        pktQueue[slot].rssi  = (int8_t)rssi;
-        pktQueue[slot].proto = proto;
-        memcpy(pktQueue[slot].data, payload, plen);
-        if (proto == 1) memcpy(pktQueue[slot].mac, src_mac, 6);
-        pktHead = (pktHead+1) % PKT_QUEUE_LEN;
-      }
+        pushPacket(1, v+3, ie_len-3, rssi, src_mac);
     }
     ies = v + ie_len;
   }
@@ -526,98 +526,27 @@ void cleanBalises() {
 }
 
 // ═══════════════════════════════════════════════
-//  SCANNER — SPI RX5808 bit-bang
+//  COMMANDES
 // ═══════════════════════════════════════════════
-
-#define TSPI 100
-
-void spiSendBit(bool high) {
-  digitalWrite(PIN_DATA, high ? HIGH : LOW);
-  delayMicroseconds(TSPI);
-  digitalWrite(PIN_CLK, HIGH);
-  delayMicroseconds(TSPI);
-  digitalWrite(PIN_CLK, LOW);
-  delayMicroseconds(TSPI);
-}
-void spiEnableHigh() { digitalWrite(PIN_LE, HIGH); delayMicroseconds(TSPI); }
-void spiEnableLow()  { digitalWrite(PIN_LE, LOW);  delayMicroseconds(TSPI); }
-
-uint16_t freqToReg(uint16_t freqMHz) {
-  uint16_t tf = (freqMHz - 479) / 2;
-  return ((tf/32) << 7) | (tf%32);
-}
-
-void setFrequency(uint16_t freqMHz) {
-  uint16_t vtxHex = freqToReg(freqMHz);
-  spiEnableHigh(); spiEnableLow();
-  spiSendBit(1); spiSendBit(0); spiSendBit(0); spiSendBit(0); spiSendBit(1);
-  for (uint8_t i=0; i<16; i++) { spiSendBit(vtxHex & 0x1); vtxHex >>= 1; }
-  for (uint8_t i=0; i<4; i++) spiSendBit(0);
-  spiEnableHigh(); delay(2);
-  digitalWrite(PIN_CLK, LOW); digitalWrite(PIN_DATA, LOW);
-}
-
-void resetRxModule() {
-  spiEnableHigh(); spiEnableLow();
-  spiSendBit(1); spiSendBit(1); spiSendBit(1); spiSendBit(1); spiSendBit(1);
-  for (uint8_t i=0; i<20; i++) spiSendBit(0);
-  spiEnableHigh(); delay(10);
-  // power setup
-  uint32_t options = 0b11010000110111110011UL;
-  spiEnableHigh(); spiEnableLow();
-  spiSendBit(0); spiSendBit(1); spiSendBit(0); spiSendBit(1); spiSendBit(1);
-  for (uint8_t i=0; i<20; i++) { spiSendBit(options & 0x1); options >>= 1; }
-  spiEnableHigh();
-}
-
-// ═══════════════════════════════════════════════
-//  SCANNER — commandes série
-// ═══════════════════════════════════════════════
-
-uint8_t hexNibble(char c) {
-  if (c>='0'&&c<='9') return c-'0';
-  if (c>='A'&&c<='F') return c-'A'+10;
-  if (c>='a'&&c<='f') return c-'a'+10;
-  return 0;
-}
-
-void rebuildTable() {
-  numFreq = (rangeMax - rangeMin) / freqStep + 1;
-  for (uint16_t i=0; i<numFreq; i++) freqTable[i] = rangeMin + (uint16_t)i * freqStep;
-}
-
-// Bascule + reboot vers le mode Timer Backpack. Persisté en flash (voir
-// TimerBackpack.h) : survit à tout, y compris un vrai débranchage — c'est
-// nécessaire sur cette carte, où ouvrir le port série la reset déjà.
-void switchToBackpackMode() {
-  Serial.println("ACK:MODE=BACKPACK");
-  backpackSetPersistedMode(true);
-  delay(100);
-  ESP.restart();
-}
 
 void checkCommand() {
+  bleUartPhyPoll();
+  c5LinkPoll();
+  ibpPoll();
   while (Serial.available()) {
     char c = (char)Serial.read();
-
-    // Auto-détection : une trame MSP (parlée par RotorHazard/ExpressLRS)
-    // commence toujours par '$','X',... — un octet que notre propre
-    // protocole texte n'utilise jamais, quelle que soit sa position. On
-    // bascule dès qu'on en voit un, sans exiger que le buffer soit vide :
-    // un octet isolé (bruit, trame précédente non terminée par \n) ne doit
-    // pas pouvoir bloquer la détection indéfiniment.
-    if (c == '$') { switchToBackpackMode(); return; }
-
     if (c=='\n'||c=='\r') {
       if (cmdLen > 0) { cmdBuf[cmdLen]='\0'; handleCommand(cmdBuf); cmdLen=0; }
     } else if (cmdLen < (sizeof(cmdBuf)-1)) { cmdBuf[cmdLen++]=c; }
   }
 }
 
+void prefsSave();
+
 void handleCommand(const char* cmd) {
   if (strncmp(cmd,"STEP:",5)==0) {
-    uint8_t s=(uint8_t)atoi(cmd+5);
-    if (s==1||s==2||s==5) { freqStep=s; rebuildTable(); prefsSave(); }
+    uint8_t st=(uint8_t)atoi(cmd+5);
+    if (st==1||st==2||st==5) { freqStep=st; c5SweepConfigure(rangeMin, rangeMax, freqStep); prefsSave(); }
     Serial.print("ACK:STEP="); Serial.println(freqStep); return;
   }
   if (strncmp(cmd,"SCALE:",6)==0) {
@@ -635,8 +564,7 @@ void handleCommand(const char* cmd) {
       if (mx>mn && mn>=FMIN && mx<=FMAX) {
         bool changed = (mn!=rangeMin || mx!=rangeMax);
         rangeMin=mn; rangeMax=mx;
-        if (changed && !focusMode) rebuildTable();
-        if (changed) prefsSave();
+        if (changed) { if (!focusMode) c5SweepConfigure(rangeMin, rangeMax, freqStep); prefsSave(); }
         Serial.printf("ACK:RANGE=%d,%d\n",rangeMin,rangeMax); } }
     return;
   }
@@ -647,47 +575,30 @@ void handleCommand(const char* cmd) {
   }
   if (strncmp(cmd,"FOCUS:",6)==0) {
     const char *p=cmd+6;
-    if (strcmp(p,"OFF")==0) { focusMode=false; rebuildTable(); Serial.println("ACK:FOCUS=OFF"); return; }
-    numFreq=0;
+    if (strcmp(p,"OFF")==0) { focusMode=false; focusCount=0; c5SweepSetFocus(nullptr,0); Serial.println("ACK:FOCUS=OFF"); return; }
+    static uint16_t fl[128]; uint8_t n=0;
     for (uint8_t b=0;b<8;b++) {
       uint8_t mask=(hexNibble(p[b*2])<<4)|hexNibble(p[b*2+1]);
       for (uint8_t ch=0;ch<8;ch++) {
-        if (mask&(1<<ch)) { uint16_t freq=CHAN_FREQS[b][ch]; if(freq>=FMIN) freqTable[numFreq++]=freq; }
+        if ((mask&(1<<ch)) && n<128) { uint16_t freq=CHAN_FREQS[b][ch]; if(freq>=FMIN) fl[n++]=freq; }
       }
     }
-    for (uint8_t i=1;i<numFreq;i++) {
-      uint16_t key=freqTable[i]; int8_t j=i-1;
-      while(j>=0&&freqTable[j]>key){freqTable[j+1]=freqTable[j];j--;} freqTable[j+1]=key;
+    for (uint8_t i=1;i<n;i++) {          // tri croissant
+      uint16_t key=fl[i]; int8_t j=i-1;
+      while(j>=0&&fl[j]>key){fl[j+1]=fl[j];j--;} fl[j+1]=key;
     }
-    focusMode=(numFreq>0); Serial.printf("ACK:FOCUS=%d\n",numFreq); return;
+    focusMode=(n>0); c5SweepSetFocus(fl,n); focusCount=c5SweepChannelCount();
+    Serial.printf("ACK:FOCUS=%d\n",focusCount); return;
   }
-  if (strncmp(cmd,"BACKPACK:PHRASE:",16)==0) {
-    backpackSetPhrase(cmd+16); return;
-  }
-  if (strcmp(cmd,"BACKPACK:PHRASE?")==0) {
-    Serial.print("ACK:PHRASE="); Serial.println(backpackGetPhrase()); return;
-  }
-  if (strcmp(cmd,"MODE:BACKPACK")==0) { switchToBackpackMode(); return; }
-  // Marqueur envoyé par l'appli web juste après connexion — sert surtout à
-  // l'auto-détection du mode backpack (voir TimerBackpack.cpp), ici on se
-  // contente de confirmer qu'on est bien en mode scan.
+  if (bleUartHandlePhyCommand(cmd)) return;
+  if (c5LinkHandleCommand(cmd)) return;
+  if (ibpHandleCommand(cmd)) return;
+  // Marqueur envoyé par l'appli web juste après connexion.
   if (strcmp(cmd,"SCANAPP:HELLO")==0) { Serial.println("ACK:HELLO=SCAN"); return; }
-if (strcmp(cmd,"DIAG")==0) {
-    const uint16_t tf[]={5658,5695,5732,5760,5800,5820,5843,5880,5905,5945};
-    Serial.print("DIAG:");
-    for (uint8_t i=0;i<10;i++) {
-      setFrequency(tf[i]); delay(40);
-      uint32_t sum=0;
-      for (uint8_t s=0;s<10;s++){sum+=analogRead(PIN_RSSI);delay(2);}
-      Serial.printf("%d=%d",tf[i],(int)(sum/10));
-      if(i<9) Serial.print(',');
-    }
-    Serial.println(); return;
-  }
 }
 
 // ═══════════════════════════════════════════════
-//  PREFERENCES
+//  PRÉFÉRENCES (mêmes clés qu'avant le C5 : les réglages existants sont repris)
 // ═══════════════════════════════════════════════
 
 void prefsLoad() {
@@ -700,10 +611,10 @@ void prefsLoad() {
   savedScaleMin = prefs.getUShort("smin", 0);
   savedScaleMax = prefs.getUShort("smax", 0);
   scaleValid = (savedScaleMax > savedScaleMin);
-if (prefs.getBool("calvalid", false)) {
+  if (prefs.getBool("calvalid", false)) {
     char key[6];
     for (uint8_t i=0;i<8;i++) { snprintf(key,sizeof(key),"cal%d",i); calOffsets[i]=prefs.getShort(key,0); }
-    calValid=true;
+    calValid = true;
   }
   prefs.end();
 }
@@ -715,7 +626,7 @@ void prefsSave() {
   prefs.putUShort("rmax", rangeMax);
   prefs.putUShort("smin", savedScaleMin);
   prefs.putUShort("smax", savedScaleMax);
-if (calValid) {
+  if (calValid) {
     prefs.putBool("calvalid", true);
     char key[6];
     for (uint8_t i=0;i<8;i++) { snprintf(key,sizeof(key),"cal%d",i); prefs.putShort(key,calOffsets[i]); }
@@ -727,31 +638,26 @@ if (calValid) {
 //  SETUP
 // ═══════════════════════════════════════════════
 
-void setup() {
-  // Mode persisté en flash (voir MODE:BACKPACK / "MODE:SCAN" et
-  // TimerBackpack.h) — lu avant toute init scanner/WiFi, car le mode Timer
-  // Backpack ne doit rien partager avec le sniffer WiFi (même radio, jamais
-  // utilisés en même temps).
-  g_backpackMode = backpackGetPersistedMode();
-  if (g_backpackMode) {
-    backpackSetup();
-    return;
-  }
+// Remet la radio Wi-Fi comme le sniffer l'attend (après que le backpack intégré l'a utilisée).
+void snifferRestore(uint8_t channel) {
+  wifi_promiscuous_filter_t flt;
+  flt.filter_mask = WIFI_PROMIS_FILTER_MASK_MGMT;
+  esp_wifi_set_promiscuous_filter(&flt);
+  esp_wifi_set_promiscuous_rx_cb(wifi_sniffer_cb);
+  esp_wifi_set_promiscuous(true);
+  esp_wifi_set_channel(channel, WIFI_SECOND_CHAN_NONE);
+}
 
-  pinMode(PIN_CLK,    OUTPUT);
-  pinMode(PIN_DATA,   OUTPUT);
-  pinMode(PIN_LE,     OUTPUT);
-  pinMode(PIN_RSSI,   INPUT);
-analogReadResolution(ADC_RESOLUTION);
+void setup() {
+  prefsLoad();
+  c5SweepConfigure(rangeMin, rangeMax, freqStep);
+  bleUartBegin("DroneScanTool"); // pour l'APK Android, qui n'a pas Web Serial
+  c5LinkBegin();                 // récepteur ESP32-C5 sur UART1 (voir C5Link.h)
 
   Serial.begin(BAUD_RATE); // -> IO.begin(), demarre le vrai Serial (voir macro plus haut)
-  bleUartBegin("DroneScanTool"); // pour l'APK Android, qui n'a pas Web Serial
   delay(500); // attendre USB CDC
 
-  prefsLoad();
-  rebuildTable();
-
-  // Init sniffer WiFi (mode station + promiscuous)
+  // Init sniffer WiFi (canal fixe)
   WiFi.mode(WIFI_MODE_STA);
   WiFi.disconnect(true, true);
   delay(200);
@@ -762,16 +668,11 @@ analogReadResolution(ADC_RESOLUTION);
   esp_wifi_set_promiscuous_rx_cb(wifi_sniffer_cb);
   esp_wifi_set_promiscuous(true);
   esp_wifi_set_channel(WIFI_SNIFFER_CHANNEL, WIFI_SECOND_CHAN_NONE);
+  ibpBegin(snifferRestore, WIFI_SNIFFER_CHANNEL);   // backpack intégré (radio partagée avec le sniffer)
 
-  resetRxModule();
-  setFrequency(5800);
-  delay(50);
-
-  uint32_t sum = 0;
-  for (uint8_t i=0;i<20;i++) { sum+=analogRead(PIN_RSSI); delay(5); }
-  uint16_t baseline = sum/20;
-
-  Serial.printf("BOOT:RSSI_BASELINE=%d,STEP=%d,CHANNELS=%d",baseline,freqStep,numFreq);
+  // Même ligne qu'avec le RX5808 (l'appli y relit pas, plage et échelle). Le
+  // « plancher » ~116 est le bruit du C5 à son gain par défaut (doc C5MK).
+  Serial.printf("BOOT:RSSI_BASELINE=116,STEP=%d,CHANNELS=%d",freqStep,c5SweepChannelCount());
   if (rangeMin!=FMIN || rangeMax!=FMAX) Serial.printf(",RANGE=%d,%d",rangeMin,rangeMax);
   if (scaleValid) Serial.printf(",SCALE=%d,%d",savedScaleMin,savedScaleMax);
   if (calValid) {
@@ -786,38 +687,8 @@ analogReadResolution(ADC_RESOLUTION);
 // ═══════════════════════════════════════════════
 
 void loop() {
-  if (g_backpackMode) { backpackLoop(); return; }
-
-  checkCommand(); // aussi ici (pas seulement dans la boucle ci-dessous) :
-                   // si numFreq tombe à 0 (FOCUS sans bande sélectionnée),
-                   // la boucle ne tourne pas du tout et ce serait la seule
-                   // chance de lire une commande.
-
-  for (uint16_t i = 0; i < numFreq; i++) {
-    checkCommand(); // une fois par canal, pas seulement une fois par
-                     // balayage (~2.7s) : sinon toute commande/détection
-                     // (y compris MODE:BACKPACK et l'auto-détection '$')
-                     // peut attendre jusqu'à un balayage complet avant
-                     // d'être vue.
-    setFrequency(freqTable[i]);
-
-    // Traiter les paquets drone pendant le temps de stabilisation PLL
-    uint32_t t0 = millis();
-    while (millis() - t0 < PLL_SETTLE_MS) {
-      processQueue();
-      delayMicroseconds(500);
-    }
-
-    uint32_t sum = 0;
-    for (uint8_t s = 0; s < RSSI_SAMPLES; s++) {
-      sum += analogRead(PIN_RSSI);
-      delayMicroseconds(200);
-    }
-    Serial.printf("%d:%d\n", freqTable[i], (int)(sum / RSSI_SAMPLES));
-  }
-  Serial.println("EOS");
-
-  // Nettoyage balises expirées + traitement queue résiduelle
+  checkCommand();
   processQueue();
   cleanBalises();
+  delay(1);
 }

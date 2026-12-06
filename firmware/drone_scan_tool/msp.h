@@ -88,6 +88,7 @@ public:
     bool            sendPacket(mspPacket_t* packet, Stream* port);
     uint8_t         convertToByteArray(mspPacket_t* packet, uint8_t* byteArray);
     uint8_t         getTotalPacketSize(mspPacket_t* packet);
+    bool            idle() const { return m_inputState == MSP_IDLE; }
 
 private:
     mspState_e  m_inputState;

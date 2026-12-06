@@ -15,13 +15,7 @@
 #include "msptypes.h"
 #include "elrs_eeprom.h"
 #include "bp_config.h"
-
-// Drone-beacon sniffer pieces, defined in drone_scan_tool.ino (same sketch,
-// so they're already plain global symbols — no shared header needed, just
-// these forward declarations) and reused here for coexistUpdate() below.
-extern "C" void IRAM_ATTR wifi_sniffer_cb(void *buf, wifi_promiscuous_pkt_type_t type);
-void processQueue();
-void cleanBalises();
+#include "BleUart.h" // pour relayer DVR-REC/OSD au Laptimer web via IO (BLE) — voir ProcessMSPPacketFromPeer()
 
 // ═══════════════════════════════════════════════
 //  State
@@ -33,20 +27,9 @@ static bp_state_e connectionState = bp_starting;
 static uint32_t   bindingStart    = 0;
 static bool       isBinding       = false;
 
-// Why flash and not RTC memory: see the longer explanation in TimerBackpack.h.
-void backpackSetPersistedMode(bool backpackMode) {
-  Preferences p;
-  p.begin("rssi-scan", false);
-  p.putBool("bpMode", backpackMode);
-  p.end();
-}
-bool backpackGetPersistedMode() {
-  Preferences p;
-  p.begin("rssi-scan", true);
-  bool on = p.getBool("bpMode", false);
-  p.end();
-  return on;
-}
+// Pas de struct/état à part pour l'OSD : backpackSendOSD() réutilise
+// directement sendAddress + MSP_ELRS_SET_SEND_UID, exactement comme le fait
+// le vrai plugin RotorHazard (VRxC_ELRS) — voir ce fichier plus bas.
 
 static ELRS_EEPROM eeprom;
 static bool         storageReady = false;
@@ -71,11 +54,11 @@ static const int maxAttempt  = 5;
 //  Storage (lazy: usable from scan mode too, for backpackSetPhrase())
 // ═══════════════════════════════════════════════
 
-// Hashes `phrase` into groupAddress/sendAddress and persists it, the same
-// MD5('-DMY_BINDING_PHRASE="<phrase>"')[0:6] scheme the ExpressLRS
-// Configurator uses. Shared by backpackSetPhrase() (explicit, over serial)
-// and ensureStorage()'s DEFAULT_BIND_PHRASE fallback (silent, automatic).
-static void applyPhrase(const char *phrase) {
+// Same MD5('-DMY_BINDING_PHRASE="<phrase>"')[0:6] scheme the ExpressLRS
+// Configurator uses, factored out so it can be reused for a pilot's OWN
+// bind phrase (Laptimer OSD) without touching the timer's own
+// groupAddress/sendAddress (that one stays reserved for RotorHazard).
+static void phraseToAddress(const char *phrase, uint8_t *outAddr) {
   char buf[112]; // "-DMY_BINDING_PHRASE=\"" + up to 64 phrase chars + "\""
   snprintf(buf, sizeof(buf), "-DMY_BINDING_PHRASE=\"%s\"", phrase);
 
@@ -86,8 +69,15 @@ static void applyPhrase(const char *phrase) {
   uint8_t digest[16];
   md5.getBytes(digest);
 
-  memcpy(groupAddress, digest, 6);
-  groupAddress[0] &= ~0x01; // must stay a valid unicast MAC — see note at OnDataRecv
+  memcpy(outAddr, digest, 6);
+  outAddr[0] &= ~0x01; // must stay a valid unicast MAC — see note at OnDataRecv
+}
+
+// Hashes `phrase` into groupAddress/sendAddress and persists it. Shared by
+// backpackSetPhrase() (explicit, over serial) and ensureStorage()'s
+// DEFAULT_BIND_PHRASE fallback (silent, automatic).
+static void applyPhrase(const char *phrase) {
+  phraseToAddress(phrase, groupAddress);
   memcpy(sendAddress, groupAddress, 6);
   bpConfig.SetGroupAddress(groupAddress);
   bpConfig.SetPhrase(phrase); // kept only so it can be read back later (backpackGetPhrase)
@@ -116,10 +106,19 @@ void backpackSetPhrase(const char *phrase) {
   ensureStorage();
   applyPhrase(phrase);
 
-  Serial.printf("ACK:PHRASE=%s,UID=%02X%02X%02X%02X%02X%02X\n",
+  IO.printf("ACK:PHRASE=%s,UID=%02X%02X%02X%02X%02X%02X\n",
                 bpConfig.GetPhrase(),
                 groupAddress[0], groupAddress[1], groupAddress[2],
                 groupAddress[3], groupAddress[4], groupAddress[5]);
+
+  // Backpack déjà démarré : l'adresse MAC d'émission (celle que les VRx
+  // filtrent) n'est fixée qu'au démarrage (SetSoftMACAddress) — sans
+  // redémarrage, on enverrait avec l'ancienne phrase et les lunettes
+  // ignoreraient tout. En mode scan (backpack pas encore lancé), rien à faire.
+  if (connectionState != bp_starting) {
+    delay(200);
+    ESP.restart();
+  }
 }
 
 // Reads back whatever phrase was last set with backpackSetPhrase(), straight
@@ -129,25 +128,8 @@ const char *backpackGetPhrase() {
   return bpConfig.GetPhrase();
 }
 
-// The web app sends this exact line right after connecting — a deliberate,
-// unambiguous marker, kept identical to the one in web/index.html's
-// connect(). This used to also be triggered by recognising command
-// prefixes (RANGE:/STEP:/...) as a "secondary signal", but that's exactly
-// the kind of guess that can misfire on bytes from something else entirely
-// (RotorHazard's own serial traffic, whatever it actually looks like) —
-// removed, so only this one deliberate marker (or an explicit MODE:SCAN)
-// switches back to scan mode.
-#define SCAN_APP_HELLO "SCANAPP:HELLO"
-
-// ═══════════════════════════════════════════════
-//  Mode switch back to scanning (persisted, needs a reboot)
-// ═══════════════════════════════════════════════
-
-static void exitToScanMode() {
-  Serial.println("ACK:MODE=SCAN");
-  backpackSetPersistedMode(false);
-  delay(100);
-  ESP.restart();
+void backpackPhraseToUid(const char *phrase, uint8_t uid[6]) {
+  phraseToAddress(phrase, uid);
 }
 
 // ═══════════════════════════════════════════════
@@ -179,15 +161,13 @@ static void ledBlip() {
 }
 
 // ═══════════════════════════════════════════════
-//  Button (BOOT, GPIO0) — tap = enter binding, hold = back to scan mode
+//  Button (BOOT) — tap = enter binding
 // ═══════════════════════════════════════════════
 
 static void buttonUpdate(uint32_t now) {
   static uint32_t lastChange = 0;
   static bool     pressed    = false;
-  static bool     longFired  = false;
   const uint32_t  DEBOUNCE_MS = 25;
-  const uint32_t  LONG_MS     = 1500;
 
   bool down = (digitalRead(PIN_BACKPACK_BUTTON) == LOW); // INPUT_PULLUP, active low
 
@@ -195,15 +175,8 @@ static void buttonUpdate(uint32_t now) {
     if (now - lastChange > DEBOUNCE_MS) {
       pressed = down;
       lastChange = now;
-      if (pressed) {
-        longFired = false;
-      } else if (!longFired) {
-        backpackEnterBinding();
-      }
+      if (!pressed) backpackEnterBinding(); // appui court au relâchement
     }
-  } else if (pressed && !longFired && (now - lastChange > LONG_MS)) {
-    longFired = true;
-    exitToScanMode();
   }
 }
 
@@ -220,62 +193,14 @@ static void buttonUpdate(uint32_t now) {
 
 static void SetSoftMACAddress() {
   WiFi.mode(WIFI_STA);
-  // Pin a known channel explicitly: this chip is the only thing in the
-  // ELRS backpack ecosystem that also runs Wi-Fi in a different role
-  // (the drone sniffer, fixed to WIFI_SNIFFER_CHANNEL in scan mode) — ESP-
-  // NOW only delivers between peers on the *same* channel, so leaving this
-  // to whatever the radio happened to default to is asking for a silent
-  // mismatch with a peer that assumes the usual channel 1.
+  // Pin a known channel explicitly: ESP-NOW only delivers between peers on
+  // the *same* channel, so leaving this to whatever the radio happened to
+  // default to is asking for a silent mismatch with a peer that assumes the
+  // usual channel 1.
   esp_wifi_set_channel(ESPNOW_CHANNEL, WIFI_SECOND_CHAN_NONE);
   WiFi.setTxPower(WIFI_POWER_19_5dBm);
   esp_wifi_set_mac(WIFI_IF_STA, groupAddress);
   esp_wifi_set_protocol(WIFI_IF_STA, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N | WIFI_PROTOCOL_LR);
-}
-
-// ═══════════════════════════════════════════════
-//  Coexistence with the drone-beacon sniffer
-// ═══════════════════════════════════════════════
-//
-// There's one 2.4 GHz radio, and ESP-NOW and the sniffer each need a
-// different channel (the sniffer's WIFI_SNIFFER_CHANNEL vs. ESPNOW_CHANNEL
-// above) — so "running both at once" really means time-sharing the radio:
-// mostly on the ESP-NOW channel (so DVR-Rec/VTx-config forwarding stays
-// responsive), with short, regular hops over to the sniffer channel to
-// catch beacons. ESP-NOW traffic arriving during a sniff window is missed,
-// same as it would be if the peer's own send just failed — acceptable here,
-// since nothing timing-critical (lap data) rides on this link, only race
-// control and VTx-channel relay.
-//
-// Detected beacons still get printed as JSON on Serial, same as scan mode
-// — which in backpack mode is also RotorHazard's MSP link. Untested against
-// a real RotorHazard: the assumption is that its MSP parser, like ours,
-// just waits for the next '$' and treats anything else as noise between
-// frames, so interleaved JSON lines get skipped rather than desyncing it.
-static void coexistUpdate(uint32_t now) {
-  static bool     onSnifferChannel = false;
-  static uint32_t windowStart      = 0;
-  const uint32_t  ESPNOW_DWELL_MS  = 1800; // mostly here, for ESP-NOW responsiveness
-  const uint32_t  SNIFF_DWELL_MS   = 220;  // brief hop to listen for beacons
-
-  if (!onSnifferChannel && now - windowStart >= ESPNOW_DWELL_MS) {
-    onSnifferChannel = true;
-    windowStart = now;
-    esp_wifi_set_promiscuous(false);
-    esp_wifi_set_channel(WIFI_SNIFFER_CHANNEL, WIFI_SECOND_CHAN_NONE);
-    wifi_promiscuous_filter_t flt;
-    flt.filter_mask = WIFI_PROMIS_FILTER_MASK_MGMT;
-    esp_wifi_set_promiscuous_filter(&flt);
-    esp_wifi_set_promiscuous_rx_cb(wifi_sniffer_cb);
-    esp_wifi_set_promiscuous(true);
-  } else if (onSnifferChannel && now - windowStart >= SNIFF_DWELL_MS) {
-    onSnifferChannel = false;
-    windowStart = now;
-    esp_wifi_set_promiscuous(false);
-    esp_wifi_set_channel(ESPNOW_CHANNEL, WIFI_SECOND_CHAN_NONE);
-  }
-
-  processQueue();
-  cleanBalises();
 }
 
 static void registerPeer(const uint8_t *address) {
@@ -298,9 +223,16 @@ static void adoptGroupAddress(const uint8_t *addr) {
   registerPeer(groupAddress);
   connectionState = bp_running;
   isBinding = false;
-  Serial.printf("ACK:BIND=OK,UID=%02X%02X%02X%02X%02X%02X\n",
+  IO.printf("ACK:BIND=OK,UID=%02X%02X%02X%02X%02X%02X\n",
                 groupAddress[0], groupAddress[1], groupAddress[2],
                 groupAddress[3], groupAddress[4], groupAddress[5]);
+}
+
+// Le Bluetooth se comporte comme l'USB : tout ce que le backpack renvoie en MSP
+// (switch DVR-REC, canal VTx, réponse de version) part sur les deux liens.
+static void sendMspToHosts(mspPacket_t *packet) {
+  msp.sendPacket(packet, &Serial);
+  msp.sendPacket(packet, &IO); // IO = Bluetooth seul (voir setBleOnly dans backpack_c3.ino)
 }
 
 static void SendVersionResponse() {
@@ -315,9 +247,12 @@ static void SendVersionResponse() {
   out.makeResponse();
   out.function = MSP_ELRS_GET_BACKPACK_VERSION;
   for (size_t i = 0; i < sizeof(version) - 1; i++) out.addByte((uint8_t)version[i]);
-  msp.sendPacket(&out, &Serial);
+  sendMspToHosts(&out);
 }
 
+// Vers l'adresse actuellement visée par sendAddress — c'est RotorHazard/sa
+// propre MSP_ELRS_SET_SEND_UID qui la fait pointer vers tel ou tel pilote
+// normalement ; backpackSendOSD() fait pareil, temporairement, plus bas.
 static int sendMSPViaEspnow(mspPacket_t *packet) {
   uint8_t packetSize = msp.getTotalPacketSize(packet);
   uint8_t nowDataOutput[packetSize];
@@ -325,6 +260,22 @@ static int sendMSPViaEspnow(mspPacket_t *packet) {
   int err = esp_now_send(sendAddress, nowDataOutput, packetSize);
   ledBlip();
   return err;
+}
+
+// ESP-NOW n'accepte qu'un paquet non acquitté à la fois en vol — le reste
+// du code (txqueue) respecte déjà ça via espnowCTS/sendLock, mais
+// backpackSendOSD() envoie plusieurs paquets d'affilée en dehors de cette
+// file, donc il doit attendre lui-même entre chaque. Bloquant (jusqu'à
+// ~200ms), acceptable vu la fréquence (par tour, pas par tick).
+static bool sendMSPViaEspnowWait(mspPacket_t *packet) {
+  uint32_t t0 = millis();
+  while (!espnowCTS && (millis() - t0) < 200) delay(1);
+  espnowCTS = false;
+  sendSuccess = false;
+  if (sendMSPViaEspnow(packet) != 0) { espnowCTS = true; return false; }
+  t0 = millis();
+  while (!espnowCTS && (millis() - t0) < 200) delay(1);
+  return sendSuccess;
 }
 
 // A packet arrived from RotorHazard over Serial (USB), headed for the peer.
@@ -367,12 +318,13 @@ static void ProcessMSPPacketFromPeer(mspPacket_t *packet) {
     return;
   }
 
-  // Only these two, relayed straight to RotorHazard over serial; everything
-  // else from peers is ignored.
+  // Only these two, relayed straight to the host (RotorHazard over USB, the
+  // Laptimer web app over Bluetooth — both as MSP); everything else from
+  // peers is ignored.
   switch (packet->function) {
     case MSP_ELRS_BACKPACK_SET_RECORDING_STATE: // DVR-REC switch: race start/stop
     case MSP_SET_VTX_CONFIG:                    // VTx channel change from the radio
-      msp.sendPacket(packet, &Serial);
+      sendMspToHosts(packet);
       break;
   }
 }
@@ -418,14 +370,110 @@ static void OnDataRecv(const uint8_t *mac_addr, const uint8_t *data, int data_le
 // ═══════════════════════════════════════════════
 
 void backpackEnterBinding() {
-  // Force back onto the ESP-NOW channel: coexistUpdate() may have left the
-  // radio on the sniffer's channel at the exact moment binding was
-  // requested, and it's skipped for the whole duration of binding.
-  esp_wifi_set_promiscuous(false);
-  esp_wifi_set_channel(ESPNOW_CHANNEL, WIFI_SECOND_CHAN_NONE);
   connectionState = bp_binding;
   bindingStart = millis();
   isBinding = true;
+}
+
+// Calqué exactement sur le vrai plugin RotorHazard (VRxC_ELRS, elrs_backpack.py) :
+// SET_SEND_UID(pilote) → SET_OSD clear → SET_OSD write (centré sur 50
+// colonnes, comme center_osd() côté plugin) → SET_OSD display →
+// SET_SEND_UID(reset). Pas de heartbeat — ELRS_SET_OSD n'en demande pas,
+// contrairement au MSP_DISPLAYPORT "canvas mode" de Betaflight avec lequel
+// il partage son numéro de fonction (182) mais pas la sémantique.
+bool backpackSendOSD(const char *phrase, const char *text) {
+  if (connectionState != bp_running) return false; // pas de peer valide pendant le binding
+  if (!phrase || !phrase[0]) return false;         // pas de bind phrase pilote connue : rien à faire
+
+  uint8_t pilotAddr[6];
+  phraseToAddress(phrase, pilotAddr);
+  registerPeer(pilotAddr); // esp_now_add_peer — exigé avant un send vers cette adresse
+
+  uint8_t savedSendAddress[6];
+  memcpy(savedSendAddress, sendAddress, 6);
+  memcpy(sendAddress, pilotAddr, 6); // = SET_SEND_UID(pilote) le temps de cette rafale
+
+  // Le texte peut contenir plusieurs lignes séparées par '~' (de haut en
+  // bas) : la dernière reste en ligne 14, les précédentes sont 4 lignes plus
+  // haut chacune — pour afficher p.ex. "GO" au-dessus d'une annonce.
+  const int MAX_LINES = 4;
+  const char *lineStart[MAX_LINES];
+  size_t      lineLen[MAX_LINES];
+  int nLines = 0;
+  for (const char *c = text; nLines < MAX_LINES; ) {
+    const char *sep = strchr(c, '~');
+    lineStart[nLines] = c;
+    lineLen[nLines] = sep ? (size_t)(sep - c) : strlen(c);
+    nLines++;
+    if (!sep) break;
+    c = sep + 1;
+  }
+
+  mspPacket_t pkt;
+  bool ok = true;
+
+  // reset() met type=MSP_PACKET_UNKNOWN — sans makeCommand(), convertToByteArray()
+  // refuse le paquet (retourne 0) et sendMSPViaEspnow() échoue avant même
+  // d'émettre quoi que ce soit sur la radio. C'est ça, et seulement ça, qui
+  // produisait ESPNOW_FAIL depuis le début (vérifié avec un sketch de test
+  // isolé) — pas un problème de canal, de MAC spoofée ou de LR mode.
+  pkt.reset(); pkt.makeCommand(); pkt.function = MSP_ELRS_SET_OSD; pkt.addByte(MSP_DP_CLEAR_SCREEN);
+  ok &= sendMSPViaEspnowWait(&pkt);
+
+  for (int li = 0; li < nLines; li++) {
+    size_t len = lineLen[li];
+    if (len > 50) len = 50; // canevas OSD ELRS : 50 colonnes (vu dans center_osd() du plugin)
+    if (len == 0) continue;
+    int row = 14 - 4 * (nLines - 1 - li);
+    if (row < 0) row = 0;
+    uint8_t col = (50 - len) / 2; // centré, comme le fait le plugin
+    pkt.reset(); pkt.makeCommand(); pkt.function = MSP_ELRS_SET_OSD; pkt.addByte(MSP_DP_WRITE_STRING);
+    pkt.addByte((uint8_t)row); // ligne (sur 18)
+    pkt.addByte(col);
+    pkt.addByte(0);   // attribut (texte normal)
+    for (size_t i = 0; i < len; i++) pkt.addByte((uint8_t)lineStart[li][i]);
+    ok &= sendMSPViaEspnowWait(&pkt);
+  }
+
+  pkt.reset(); pkt.makeCommand(); pkt.function = MSP_ELRS_SET_OSD; pkt.addByte(MSP_DP_DRAW_SCREEN);
+  ok &= sendMSPViaEspnowWait(&pkt);
+
+  memcpy(sendAddress, savedSendAddress, 6); // = SET_SEND_UID(reset), comme le plugin
+  return ok;
+}
+
+// Octet reçu par Bluetooth : le Bluetooth est un second lien MSP comme l'USB.
+// Retourne true s'il fait partie d'une trame MSP (consommé ici : elle rejoint
+// la file d'envoi comme celles venant de l'USB), false si c'est du texte
+// (commande "BACKPACK:…", "LAPTIMER:OSD:…", etc.) à traiter par l'appelant.
+bool backpackBleFeed(uint8_t c) {
+  static MSP bleMsp;
+  if (bleMsp.idle() && c != '$') return false;
+  if (bleMsp.processReceivedByte(c)) {
+    if (txqueue) xQueueSend(txqueue, bleMsp.getReceivedPacket(), (TickType_t)0);
+    bleMsp.markPacketReceived();
+  }
+  return true;
+}
+
+// Traite la partie après "LAPTIMER:OSD:" d'une commande texte reçue (en BLE) :
+// "<bind phrase du pilote>|<texte>" — partagé entre le firmware scan+backpack
+// (drone_scan_tool.ino) et la variante "backpack seul" (backpack_c3.ino).
+// Répond "ACK:OSD=SENT|ESPNOW_FAIL|ERR_NO_PHRASE,UID=…" via IO.
+void backpackHandleOsdCommand(const char *payload) {
+  const char *sep = strchr(payload, '|');
+  if (!sep) { IO.println("ACK:OSD=ERR_NO_PHRASE"); return; }
+  char phraseBuf[65]; // payload (const) ne peut être modifié : on copie la phrase à part
+  size_t plen = sep - payload;
+  if (plen > 64) plen = 64;
+  memcpy(phraseBuf, payload, plen);
+  phraseBuf[plen] = '\0';
+  bool ok = backpackSendOSD(phraseBuf, sep + 1);
+  uint8_t uid[6];
+  phraseToAddress(phraseBuf, uid);
+  IO.printf("ACK:OSD=%s,UID=%02X%02X%02X%02X%02X%02X\n",
+            ok ? "SENT" : "ESPNOW_FAIL",
+            uid[0], uid[1], uid[2], uid[3], uid[4], uid[5]);
 }
 
 void backpackSetup() {
@@ -464,16 +512,13 @@ void backpackLoop() {
   ledUpdate(now);
   buttonUpdate(now);
 
+
   if (connectionState == bp_binding && isBinding &&
       (now - bindingStart) > BINDING_NO_PEER_TIMEOUT) {
     connectionState = bp_running;
     isBinding = false;
-    Serial.println("ACK:BIND=TIMEOUT");
+    IO.println("ACK:BIND=TIMEOUT");
   }
-
-  // Skip the sniffer time-share while binding: that's a short, deliberate
-  // window where catching the peer's bind packet matters more than beacons.
-  if (connectionState != bp_binding) coexistUpdate(now);
 
   // Read Serial: feed the MSP parser, and in parallel watch for plain text
   // command lines (a human/our web app typing them, as opposed to the
@@ -494,12 +539,7 @@ void backpackLoop() {
     if (c == '\n' || c == '\r') {
       if (lineLen > 0) {
         lineBuf[lineLen] = '\0';
-        if (strcmp(lineBuf, "MODE:SCAN") == 0 || strcmp(lineBuf, SCAN_APP_HELLO) == 0) {
-          // Either asked explicitly, or the scanner's web app just sent its
-          // deliberate marker right after connecting — the only two signals
-          // trusted to switch back to scan mode on their own.
-          exitToScanMode();
-        } else if (strcmp(lineBuf, "BACKPACK:BIND") == 0) {
+        if (strcmp(lineBuf, "BACKPACK:BIND") == 0) {
           backpackEnterBinding();
           Serial.println("ACK:BIND=WAITING");
         }
