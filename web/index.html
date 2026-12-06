@@ -6197,6 +6197,7 @@ document.getElementById('btn-flash-start').addEventListener('click', async () =>
     } else if (!ltRaceRunning) {
       document.getElementById('lt-race-status').textContent = 'Arrêtée';
     }
+    setTimeout(() => ltEspSend('RACE:RESULTS?'), 1500);   // la course suivie en direct est enregistrée : le S3 peut la libérer
   }
   function ltS3OnState(state, n, auto) {
     const first = !ltS3Cap;
@@ -6230,9 +6231,10 @@ document.getElementById('btn-flash-start').addEventListener('click', async () =>
       if (r.epoch > 0 && Math.abs(Date.now() / 1000 - r.epoch) > 86400 * 365) return;   // heure aberrante
       const tsMs = r.epoch > 0 ? r.epoch * 1000 : Date.now();
       const trk = ltTracks.find(t => !t.archived && t.name === r.track) || null;
+      let allKept = true;   // tous les pilotes de cette course sont chez nous : le S3 peut la libérer
       Object.keys(r.pilots).forEach(k => {
         const rp = r.pilots[k], slot = parseInt(k, 10), p = ltPilots[slot];
-        if (!p) return;
+        if (!p) { allKept = false; return; }
         const id = `s3_${r.raceNum}_${r.epoch}_${slot}`;
         const known = ltSessions.some(e => (e.races || []).some(x => x.id === id ||
           (x.s3Num === r.raceNum && (e.name === p.name) && Math.abs(new Date(x.ts).getTime() - tsMs) < 12 * 3600 * 1000)));
@@ -6249,6 +6251,8 @@ document.getElementById('btn-flash-start').addEventListener('click', async () =>
         ltPersistRun(p, run, trk);
         added++;
       });
+      // Récupérée (ou déjà là) : le S3 l'efface, il ne garde que les courses que l'appli n'a pas encore.
+      if (allKept) ltEspSend('RACE:DEL:' + r.raceNum);
     });
     if (added) document.getElementById('lt-race-status').textContent = `${added} course${added > 1 ? 's' : ''} récupérée${added > 1 ? 's' : ''} depuis le S3`;
   }

@@ -152,6 +152,7 @@ With the built-in backpack the S3 can run a whole race by itself (`RaceCore.h` =
 | `RACE:AUTO:<0/1>` | 1 = the S3 starts/stops on the DVR switch by itself |
 | `RACE:TIME:<unix s>` | clock, to date the stored races |
 | `RACE:START` / `RACE:STOP` / `RACE:STATE?` / `RACE:CFG?` / `RACE:RESULTS?` | control and read-back |
+| `RACE:DEL:<race n>` | the app has stored that race: the S3 frees it (answer `RC,A,DEL,<n>,<0/1>`) |
 
 Events (S3 → app): `RC,T,<state>,<race n>,<auto>,<pilots>`, `RC,A,STAGING|START|STOP|ERR,…`, `RC,H`/`RC,L` (hole shot / lap), `RC,F` (winner), and for the stored races `RC,R` / `RC,P` / `RC,Q` / `RC,REND`. In the app: *Réglages → Timer autonome* ("Le S3 mène la course"); the app then only mirrors the race (passes still come as `L,P,…`), speaks, records, and imports the races it missed.
 

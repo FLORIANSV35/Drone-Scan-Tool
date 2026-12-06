@@ -370,6 +370,24 @@ bool raceHandleCommand(const char *cmd) {
       IO.printf("RC,C,P,%d,%u,%u,%u,%u,%u,%s\n", i, cc.pilots[i].freq, cc.pilots[i].entry, cc.pilots[i].exit, cc.pilots[i].osd,
                 (unsigned)strlen(cc.pilots[i].phrase), cc.pilots[i].name);
     IO.println("RC,C,END");
+  } else if (strncmp(c, "DEL:", 4) == 0) {
+    // L'appli a bien récupéré cette course : on la libère (le S3 ne garde que celles qu'elle n'a pas encore).
+    unsigned num = (unsigned)atoi(c + 4); bool found = false;
+    xSemaphoreTake(s_mtx, portMAX_DELAY);
+    for (uint8_t idx = 0; idx < 2; idx++) {
+      RcRecord r;
+      if (!loadRecord(idx, &r) || r.raceNum != num) continue;
+      char key[4]; snprintf(key, sizeof(key), "r%u", idx);
+      s_prefs.begin("race", false);
+      s_prefs.remove(key);
+      // la prochaine course écrit à (ri+1) : si on libère la plus récente, il faut qu'elle prenne cette place
+      // et pas celle de l'autre, qu'on garde.
+      if (s_prefs.getUChar("ri", 1) == idx) s_prefs.putUChar("ri", idx ^ 1);
+      s_prefs.end();
+      found = true;
+    }
+    xSemaphoreGive(s_mtx);
+    IO.printf("RC,A,DEL,%u,%u\n", num, found ? 1 : 0);
   } else if (strcmp(c, "RESULTS?") == 0) {
     memset(&s_res, 0, sizeof(s_res)); s_res.active = true;
   } else {
