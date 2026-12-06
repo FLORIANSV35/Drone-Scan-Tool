@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Schéma du Laptimer</title>
+<style>
+  :root {
+    --bg:#f4f5f8; --card:#fff; --tx:#1b2433; --tx2:#4b5566; --tx3:#7a8497; --bd:#d6dae3;
+    --c5:#7c3aed; --s3:#1a5fb4; --app:#16a34a; --bp:#d97706; --hw:#64748b; --entry:#16a34a; --exit:#f59e0b; --bad:#dc2626;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#0f1420; --card:#171d2c; --tx:#e6e9f0; --tx2:#aab2c3; --tx3:#7d879c; --bd:#2c3550; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; padding:24px 16px 48px; background:var(--bg); color:var(--tx);
+         font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif; }
+  main { max-width:1040px; margin:0 auto; }
+  h1 { font-size:22px; margin:0 0 4px; }
+  .sub { color:var(--tx3); margin:0 0 22px; }
+  section { background:var(--card); border:1px solid var(--bd); border-radius:12px; padding:18px 18px 14px; margin-bottom:18px; }
+  h2 { font-size:15px; margin:0 0 10px; letter-spacing:.2px; }
+  h2 span { color:var(--tx3); font-weight:500; }
+  svg { width:100%; height:auto; display:block; }
+  svg text { fill:var(--tx); font:12px -apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif; }
+  svg .t2 { fill:var(--tx2); } svg .t3 { fill:var(--tx3); font-size:11px; }
+  svg .b { font-weight:700; } svg .h { font-size:13px; font-weight:700; }
+  svg .box { fill:var(--card); stroke-width:2; }
+  svg .arrow { stroke:var(--tx3); stroke-width:2; fill:none; marker-end:url(#ah); }
+  svg .lbl { fill:var(--tx3); font-size:11px; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th, td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--bd); vertical-align:top; }
+  th { color:var(--tx3); font-weight:600; font-size:12px; }
+  code { font:12px ui-monospace,Menlo,Consolas,monospace; background:rgba(120,130,150,.15); padding:1px 5px; border-radius:4px; }
+  .steps { display:grid; grid-template-columns:repeat(auto-fit,minmax(190px,1fr)); gap:10px; margin:6px 0 4px; counter-reset:s; }
+  .step { border:1px solid var(--bd); border-radius:10px; padding:10px 12px; position:relative; }
+  .step::before { counter-increment:s; content:counter(s); position:absolute; top:-9px; left:10px; background:var(--s3); color:#fff;
+                  width:20px; height:20px; border-radius:50%; font:700 11px/20px sans-serif; text-align:center; }
+  .step b { display:block; margin-bottom:2px; }
+  .step small { color:var(--tx2); }
+  .rules { display:grid; grid-template-columns:repeat(auto-fit,minmax(230px,1fr)); gap:10px; }
+  .rule { border-left:4px solid var(--app); background:rgba(120,130,150,.08); padding:8px 12px; border-radius:0 8px 8px 0; }
+  .rule.c2 { border-color:var(--exit); } .rule.c3 { border-color:var(--s3); } .rule.c4 { border-color:var(--c5); }
+  .rule b { display:block; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Comment fonctionne le Laptimer</h1>
+  <p class="sub">De l'antenne du timer jusqu'au temps affiché et aux lunettes. Tout est daté par l'horloge du récepteur C5.</p>
+
+  <section>
+    <h2>1. La chaîne complète <span>— du signal radio au temps de tour</span></h2>
+    <svg viewBox="0 0 1100 430" role="img" aria-label="Chaîne de mesure du Laptimer">
+      <defs><marker id="ah" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="var(--tx3)"/></marker></defs>
+
+      <!-- Drones -->
+      <rect class="box" x="10" y="40" width="140" height="130" rx="10" style="stroke:var(--hw)"/>
+      <text class="h" x="80" y="64" text-anchor="middle">Drones</text>
+      <text class="t2" x="80" y="84" text-anchor="middle">VTx 5,8 GHz</text>
+      <text class="t2" x="80" y="102" text-anchor="middle">1 à 8 pilotes</text>
+      <text class="t3" x="80" y="130" text-anchor="middle">1 fréquence</text>
+      <text class="t3" x="80" y="145" text-anchor="middle">par pilote</text>
+      <path class="arrow" d="M150 105 H188"/><text class="lbl" x="169" y="96" text-anchor="middle">radio</text>
+
+      <!-- C5 -->
+      <rect class="box" x="192" y="40" width="240" height="190" rx="10" style="stroke:var(--c5)"/>
+      <text class="h" x="312" y="64" text-anchor="middle" style="fill:var(--c5)">ESP32-C5 · récepteur</text>
+      <text class="t3" x="312" y="80" text-anchor="middle">firmware C5MK, inchangé</text>
+      <text class="t2" x="206" y="108">• saute entre jusqu'à 8 fréquences</text>
+      <text class="t2" x="206" y="127">• ~1000 mesures/s par pilote</text>
+      <text class="t2" x="206" y="146">• RSSI brut 0–1023 (≈ 16 pts/dB)</text>
+      <text class="t2" x="206" y="165">• bruit de fond ≈ 140</text>
+      <text class="t2" x="206" y="184">• horloge C5 (µs) sur chaque mesure</text>
+      <text class="t3" x="206" y="214">reçoit « P,f0…f7 » : les fréquences</text>
+      <path class="arrow" d="M432 105 H476"/><text class="lbl" x="454" y="94" text-anchor="middle">UART</text><text class="lbl" x="454" y="124" text-anchor="middle">921 600</text>
+
+      <!-- S3 -->
+      <rect class="box" x="480" y="20" width="340" height="260" rx="10" style="stroke:var(--s3)"/>
+      <text class="h" x="650" y="44" text-anchor="middle" style="fill:var(--s3)">ESP32-S3 · le timer</text>
+      <rect x="494" y="56" width="312" height="52" rx="7" fill="rgba(26,95,180,.10)"/>
+      <text class="b" x="506" y="74">C5Link</text>
+      <text class="t2" x="506" y="92">fenêtres de 20 ms (pic) → R,ms,v0…v7</text>
+      <rect x="494" y="114" width="312" height="122" rx="7" fill="rgba(26,95,180,.10)"/>
+      <text class="b" x="506" y="132">LapEngine · détection des passages</text>
+      <text class="t2" x="506" y="151">① niveau 0–100 = (brut − bruit figé) / échelle</text>
+      <text class="t2" x="506" y="169">② hystérésis : monte ≥ Entry, redescend ≤ Exit</text>
+      <text class="t2" x="506" y="187">③ liste brute des passages (début, pic, fin)</text>
+      <text class="t2" x="506" y="205">④ historique du signal, tranches de 100 ms</text>
+      <text class="t3" x="506" y="225">en mémoire (PSRAM) : survit à une coupure de liaison</text>
+      <text class="t3" x="650" y="256" text-anchor="middle">vérification des fréquences : V,état,slots vus,f0…f7</text>
+      <text class="t3" x="650" y="272" text-anchor="middle">zéro de course = instant du bip (LAP:START:t0)</text>
+      <path class="arrow" d="M820 150 H864"/><text class="lbl" x="842" y="138" text-anchor="middle">USB</text><text class="lbl" x="842" y="168" text-anchor="middle">ou BLE</text>
+
+      <!-- App -->
+      <rect class="box" x="868" y="20" width="222" height="260" rx="10" style="stroke:var(--app)"/>
+      <text class="h" x="979" y="44" text-anchor="middle" style="fill:var(--app)">Appli web</text>
+      <text class="t3" x="979" y="60" text-anchor="middle">flosv.fr/DST · onglet Laptimer</text>
+      <text class="t2" x="882" y="90">• seuils Entry/Exit, échelle,</text><text class="t2" x="890" y="106">bruit figé</text>
+      <text class="t2" x="882" y="128">• règles : hole shot, temps mini,</text><text class="t2" x="890" y="144">passages retirés ✕</text>
+      <text class="t2" x="882" y="166">• hole shot, tours, rang</text>
+      <text class="t2" x="882" y="188">• voix, OSD, fin de course</text>
+      <text class="t2" x="882" y="210">• archive + correction 🔧</text>
+      <text class="t2" x="882" y="232">• réglages par track</text>
+      <text class="t3" x="979" y="262" text-anchor="middle">mémoire : navigateur</text>
+
+      <!-- Commandes app -> S3 -->
+      <path class="arrow" d="M900 280 V322 H650 V284" style="stroke-dasharray:5 4"/>
+      <text class="lbl" x="775" y="314" text-anchor="middle">commandes (fréquences, seuils, départ…)</text>
+
+      <!-- Backpack + lunettes -->
+      <path class="arrow" d="M1030 280 V352"/><text class="lbl" x="1038" y="318">BLE</text>
+      <rect class="box" x="900" y="354" width="190" height="56" rx="10" style="stroke:var(--bp)"/>
+      <text class="h" x="995" y="376" text-anchor="middle" style="fill:var(--bp)">Backpack ESP32-C3</text>
+      <text class="t3" x="995" y="395" text-anchor="middle">BLE ← appli · ESP-NOW → lunettes</text>
+      <path class="arrow" d="M900 382 H826"/><text class="lbl" x="863" y="374" text-anchor="middle">ESP-NOW</text>
+      <rect class="box" x="636" y="354" width="190" height="56" rx="10" style="stroke:var(--hw)"/>
+      <text class="h" x="731" y="376" text-anchor="middle">Lunettes · OSD</text>
+      <text class="t3" x="731" y="395" text-anchor="middle">tours, hole shot, GO, canal</text>
+      <text class="t3" x="20" y="372">Le backpack relaie aussi l'interrupteur « DVR Rec » de la</text>
+      <text class="t3" x="20" y="388">radio : il lance / arrête la course.</text>
+    </svg>
+  </section>
+
+  <section>
+    <h2>2. Ce que se disent l'appli et le S3 <span>— texte simple, USB ou Bluetooth</span></h2>
+    <table>
+      <tr><th>Appli → S3</th><th>Rôle</th></tr>
+      <tr><td><code>C5:PILOTS:f0,…,f7</code></td><td>Fréquences des pilotes (0 = slot éteint). Renvoyées si le S3 ne les a pas.</td></tr>
+      <tr><td><code>LAP:SPAN:45</code> · <code>LAP:CFG:e0,x0,…</code></td><td>Échelle du niveau (dB) puis seuils Entry/Exit de chaque slot. Envoyés à chaque réglage et à la connexion.</td></tr>
+      <tr><td><code>LAP:NOISE:v,…</code></td><td>Bruit de fond figé (analyse du bruit) : plus aucun ajustement automatique.</td></tr>
+      <tr><td><code>LAP:START:t0</code> · <code>LAP:STOP</code></td><td>Départ avec l'instant exact du bip (horloge C5), arrêt. Le départ efface la course précédente.</td></tr>
+      <tr><td><code>LAP:STATE?</code> · <code>LAP:DUMP</code> · <code>LAP:HIST</code></td><td>Après une coupure : état, passages manqués, trous dans l'historique.</td></tr>
+      <tr><th>S3 → appli</th><th></th></tr>
+      <tr><td><code>R,ms,v0…v7</code></td><td>Signal brut des pilotes toutes les 20 ms : courbes en direct et trace enregistrée.</td></tr>
+      <tr><td><code>L,P,slot,n,t</code> · <code>L,E,…</code></td><td>Début / fin d'un passage, en direct, daté depuis le bip.</td></tr>
+      <tr><td><code>V,état,slots,f0…f7</code></td><td>Vérification des fréquences : « S3 ✓ · C5 ✓ » sous chaque pilote.</td></tr>
+      <tr><td><code>L,T</code> · <code>L,A</code> · <code>L,D</code> · <code>L,H</code></td><td>État, accusés de départ / arrêt, relecture des passages et de l'historique.</td></tr>
+    </table>
+  </section>
+
+  <section>
+    <h2>3. Détecter un passage <span>— le niveau d'un pilote dans le temps</span></h2>
+    <svg viewBox="0 0 1000 260" role="img" aria-label="Détection d'un passage par hystérésis">
+      <rect x="40" y="20" width="890" height="190" fill="none" stroke="var(--bd)"/>
+      <!-- Entry / Exit -->
+      <line x1="40" y1="70" x2="930" y2="70" stroke="var(--entry)" stroke-width="2" stroke-dasharray="6 4"/>
+      <text class="lbl" x="936" y="74" style="fill:var(--entry)">Entry</text>
+      <line x1="40" y1="110" x2="930" y2="110" stroke="var(--exit)" stroke-width="2" stroke-dasharray="6 4"/>
+      <text class="lbl" x="936" y="114" style="fill:var(--exit)">Exit</text>
+      <line x1="40" y1="200" x2="930" y2="200" stroke="var(--tx3)" stroke-width="1"/>
+      <text class="lbl" x="44" y="224">bruit de fond (figé) = niveau 0</text>
+      <text class="lbl" x="44" y="34">100 = 45 dB au-dessus du bruit</text>
+      <!-- Courbe : deux passages + un creux qui ne compte pas -->
+      <path d="M40 195 L120 192 L170 190 C200 130 215 40 245 36 C275 32 290 120 320 188 L430 194
+               C455 150 470 60 500 50 C520 46 540 70 552 96 C560 90 575 80 590 60 C600 50 625 52 640 80 C660 140 680 185 700 192 L930 196"
+            fill="none" stroke="var(--s3)" stroke-width="2.5"/>
+      <!-- repères passage 1 -->
+      <circle cx="198" cy="70" r="5" fill="var(--entry)"/><text class="b" x="198" y="58" text-anchor="middle">① début du passage</text>
+      <circle cx="302" cy="110" r="5" fill="var(--exit)"/><text class="t2" x="302" y="132" text-anchor="middle">fin (≤ Exit)</text>
+      <!-- passage 2 avec creux -->
+      <circle cx="478" cy="70" r="5" fill="var(--entry)"/><text class="b" x="478" y="58" text-anchor="middle">② passage suivant</text>
+      <text class="t3" x="556" y="128" text-anchor="middle">le creux reste au-dessus d'Exit :</text>
+      <text class="t3" x="556" y="142" text-anchor="middle">pas de faux passage</text>
+      <circle cx="668" cy="110" r="5" fill="var(--exit)"/>
+      <!-- temps -->
+      <path d="M198 238 H478" stroke="var(--tx3)" marker-end="url(#ah)" fill="none"/>
+      <text class="t2" x="338" y="252" text-anchor="middle">tour = temps entre deux débuts de passage</text>
+    </svg>
+    <p class="t3" style="color:var(--tx3);margin:6px 0 0">Un nouveau passage n'est compté qu'après être redescendu sous <b>Exit</b>. Un drone posé près de l'antenne sature le niveau et oscille : baisser Exit et augmenter le temps minimum par tour évite les faux passages.</p>
+  </section>
+
+  <section>
+    <h2>4. Du passage au temps <span>— les règles appliquées par l'appli</span></h2>
+    <div class="rules">
+      <div class="rule"><b>Hole shot</b>bip → 1er passage. Il doit arriver après le « temps minimum du hole shot » du track (sinon c'est le drone encore devant la porte).</div>
+      <div class="rule c2"><b>Tours</b>le tour 1 va du 1er au 2e passage, le tour 2 du 2e au 3e… Un passage plus proche du précédent que le « temps minimum par tour » est ignoré.</div>
+      <div class="rule c3"><b>Passages retirés (✕)</b>le tour est fusionné avec le suivant ; le retrait suit le passage même si on déplace les seuils. Retirer le hole shot promeut le passage suivant.</div>
+      <div class="rule c4"><b>Mode Race</b>la course s'arrête quand un pilote a fait N tours (hole shot non compté). Classement : plus de passages devant, puis le plus tôt.</div>
+    </div>
+  </section>
+
+  <section>
+    <h2>5. Vie d'une course</h2>
+    <div class="steps">
+      <div class="step"><b>Réglages</b><small>Track, mode, tours, temps minimums, échelle, analyse du bruit (drones éteints).</small></div>
+      <div class="step"><b>START</b><small>« Prépare-toi » : délai aléatoire de 1 à 5 s. L'OSD annonce la course.</small></div>
+      <div class="step"><b>Départ</b><small>300 ms avant le bip : <code>LAP:START:t0</code>. Le zéro du S3 est le bip.</small></div>
+      <div class="step"><b>En course</b><small>Le S3 détecte, l'appli affiche, annonce (voix), pousse hole shot et tours à l'OSD.</small></div>
+      <div class="step"><b>Coupure ?</b><small>Le S3 continue. À la reconnexion l'appli relit les passages manquants.</small></div>
+      <div class="step"><b>Fin</b><small>STOP ou N tours. La course est archivée, <b>même sans tour</b>, avec la trace du signal.</small></div>
+      <div class="step"><b>Correction 🔧</b><small>On rejoue la trace avec d'autres seuils, on retire des passages, on applique.</small></div>
+    </div>
+  </section>
+</main>
+</body>
+</html>

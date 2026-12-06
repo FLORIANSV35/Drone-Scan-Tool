@@ -1,27 +1,35 @@
 # Drone Scan Tool
 
-A 5.8 GHz (FPV) spectrum analyzer and drone beacon (Remote ID) detector, built on an **ESP32-S3** and an **RX5808** module.
+A 5.8 GHz FPV race-timing and drone beacon (Remote ID) tool, built on an **ESP32-S3**, an **ESP32-C5** receiver and an **ESP32-C3** backpack.
 
-The ESP32-S3 does two things in parallel:
+The ESP32-S3 does two things:
 
-- **5.8 GHz spectrum**: it sweeps 5645–5945 MHz with the RX5808 and streams RSSI measurements over the serial port.
 - **Drone beacon sniffer**: it listens for the 2.4 GHz Wi-Fi frames that carry drone identification and forwards them as JSON.
+- **5.8 GHz gateway**: it reads an **ESP32-C5 receiver** over UART (see [below](#esp32-c5-receiver)) and relays it to the web app over Bluetooth, either as a **band sweep** (the Scanner view) or as the **signal of up to 8 pilots** (the Laptimer). The RX5808 module is no longer used.
 
-A web app (Web Serial) displays the spectrum and a map of detected drones, and can flash the firmware from the browser.
+A web app (Web Serial / Web Bluetooth) shows the spectrum, the drone map and the Laptimer, and can flash the firmware from the browser.
 
-The same firmware can also switch into **RotorHazard Timer Backpack** mode for race timing — see [below](#rotorhazard-timer-backpack-mode). It's a mode switch (one serial command plus a reboot), not a reflash. The RX5808 sweep is scan-mode-only, but the drone sniffer now runs in backpack mode too, time-shared with ESP-NOW on the one Wi-Fi radio.
+Race timing (the Laptimer tab of the web app) uses a **separate ESP32-C3 backpack**: it pushes lap info to the pilots' goggles OSD over ESP-NOW and relays the radio's `DVR Rec` switch — see [below](#timer-backpack-firmware-esp32-c3). The ESP32-S3 stays a pure scanner/sniffer; the web app talks to both over Bluetooth.
 
 ## Repository layout
 
 ```
-firmware/drone_scan_tool/
-  drone_scan_tool.ino   Arduino firmware (ESP32-S3) — scanner/sniffer + mode switch
-  config.h              Pins, scan range, sniffer settings
-  TimerBackpack.h/.cpp  RotorHazard Timer Backpack mode (ESP-NOW <-> serial MSP bridge)
-  bp_config.h/.cpp      Timer backpack settings storage (EEPROM)
+firmware/drone_scan_tool/   ESP32-S3: drone beacon sniffer + C5 receiver gateway
+  drone_scan_tool.ino   Arduino firmware
+  config.h              C5 UART pins, sniffer settings
+  C5Parser.h            Reader for the C5's UART protocol (pure C++, host-testable)
+  C5Link.h/.cpp         UART task, reduction, `C5:` commands
+  BleUart.h/.cpp        Bluetooth (Nordic UART service) transport, shared with the C3 firmware
+firmware/tests/             Host-side tests (c5parser_test.cpp, lapengine_test.cpp, ridframes_test.cpp)
+firmware/backpack_c3/       ESP32-C3: Timer Backpack (ESP-NOW <-> MSP/Bluetooth)
+  backpack_c3.ino       Arduino firmware
+  config.h              LED/button pins, default phrase placeholder
+  TimerBackpack.h/.cpp  ESP-NOW <-> serial MSP bridge, OSD push, DVR-REC relay
+  bp_config.h/.cpp      Backpack settings storage (EEPROM)
   msp.h/.cpp, msptypes.h, crc.h/.cpp, elrs_eeprom.h/.cpp
-                        Small helpers the Timer Backpack mode is built on,
-                        adapted from the ExpressLRS Backpack project (GPL-3.0)
+                        Small helpers the backpack is built on, adapted from
+                        the ExpressLRS Backpack project (GPL-3.0)
+  BleUart.*             Symlinks to the S3 sketch's copies
 web/
   index.html            Web app (single file, no build step)
 ```
@@ -29,22 +37,19 @@ web/
 ## Hardware
 
 - ESP32-S3 DevKit
-- RX5808 receiver module (with RSSI output accessible)
+- ESP32-C5 board (tested here: Waveshare ESP32-C5-Zero) running the [C5MK](https://github.com/LouisHitchcock/FPVGateC5MK) receiver firmware
+- (optional) ESP32-C3 board for the [timer backpack](#timer-backpack-firmware-esp32-c3)
 
-### Wiring
+### Wiring (S3 ⇄ C5)
 
-| RX5808        | ESP32-S3          |
-|---------------|-------------------|
-| CH1 (DATA)    | GPIO 4            |
-| CH2 (LE)      | GPIO 5            |
-| CH3 (CLK)     | GPIO 6            |
-| RSSI          | GPIO 1 (ADC1_CH0) |
-| VCC           | 3.3 V             |
-| GND           | GND               |
+| ESP32-S3         | | ESP32-C5 (Waveshare) |
+|------------------|-|----------------------|
+| GPIO17 (TX)      | → | GPIO4 (RX)         |
+| GPIO18 (RX)      | ← | GPIO5 (TX)         |
+| GND              | — | GND                |
+| 5 V              | → | 5 V                |
 
-GPIO 19/20 are reserved for USB CDC. ADC2 is incompatible with Wi-Fi, which is why an ADC1 pin is used.
-
-Two more pins are used only by [Timer Backpack mode](#rotorhazard-timer-backpack-mode): a status LED on GPIO 21, and the board's BOOT button on GPIO 0. Both are unused and harmless in scanning mode.
+921600 baud, 8N1, 3.3 V logic. Power the C5 from 5 V, not from the S3's 3V3 pin (the C5 radio's start-up current can exceed what the S3's regulator supplies). GPIO 19/20 are reserved for USB CDC.
 
 ## Flashing the firmware
 
@@ -67,13 +72,31 @@ Open `web/index.html` in a Chromium-based browser (Chrome, Edge), since Web Seri
 
 The app loads Leaflet, CryptoJS and esptool-js from CDNs, so it needs an Internet connection.
 
-### Bluetooth (scan mode only)
+### Bluetooth
 
-In scan mode, the ESP32-S3 also runs a BLE "UART" service (Nordic UART Service UUIDs — `BleUart.h`/`.cpp`), mirroring the exact same text protocol as the serial connection. This exists mainly for Android, which has no Web Serial (only WebUSB, which this board's UART bridge chip can't speak) — Bluetooth is the only realistic wireless path there, in particular for [the Android APK](#android-app). Desktop browsers can keep using Web Serial over USB as before.
+Both ESP32s (the S3 scanner `DroneScanTool` and the C3 backpack `DST-Backpack`) run a BLE "UART" service (Nordic UART Service UUIDs — `BleUart.h`/`.cpp`), mirroring the same text protocol as the serial connection. This exists mainly for Android, which has no Web Serial (only WebUSB, which this board's UART bridge chip can't speak) — Bluetooth is the only realistic wireless path there, in particular for [the Android APK](#android-app). Desktop browsers can keep using Web Serial over USB as before for the scanner.
 
-Not disabled in backpack mode, it's just not started there: Serial in that mode is the MSP link to RotorHazard and nothing else should be mixed into it.
+The page can hold **two Bluetooth links at once** (⚙ Connexion → "⚡ BLUETOOTH" for the scanner, "⚡ BACKPACK BT" for the backpack): scan and beacons come from the S3, while the Laptimer's OSD messages, the backpack commands and the `DVR Rec` switch go through the C3. The device name is in the advertising packet (the 128-bit service UUID goes in the scan response), so Chrome on Android shows names instead of bare MAC addresses.
 
-> The browser side (Web Bluetooth) has no way to request a specific PHY (1M/2M/Coded-long-range) — that's negotiated below the JavaScript API, by the OS's own Bluetooth stack. So this gives you a wireless connection; it doesn't guarantee extended range, which depends on hardware/OS on the other end. Untested on real hardware so far (no board connected while this was written) — needs an actual BLE central (Chrome on a computer or phone) connecting and checking both short (`ACK:`) and long (`{"id":...}` drone JSON) lines arrive intact, and that typed commands (`RANGE:`, etc.) reach the firmware the same as over serial.
+**BLE PHY.** The dropdown next to the Bluetooth buttons asks for **Normal (1M)**, **Rapide (2M)** or **Long Range (Coded)**. It is negotiated by the firmware with the phone's controller after the connection (LE PHY Update — Web Bluetooth itself has no API for it, but doesn't need one), and the PHY actually obtained is reported next to the dropdown (`ACK:BLEPHY=…`): it can differ from the request, e.g. a Mac stays on 2M whatever is asked, while some Android phones accept Coded. Discovery and the initial connection are always 1M, so you need to be close at first; Coded only applies once connected. Coded is much slower — fine for commands and lap data, it may lag the scan stream at long range.
+
+## ESP32-C5 receiver
+
+The C5 runs the open **C5MK** firmware ([LouisHitchcock/FPVGateC5MK](https://github.com/LouisHitchcock/FPVGateC5MK), release v1.2.6, `c5zero` build, flashed unchanged): it uses the C5's own 5 GHz radio as a receiver, hops between up to 8 pilot frequencies (5180–5917 MHz) and measures the band power of each ~1000 times a second from raw I/Q, each reading stamped by the C5's clock. First flash over USB (their `release/README.md`: bootloader, partition table, OTA data and firmware at `0x2000`, `0x8000`, `0xf000`, `0x20000`; check `SHA256SUMS.txt`).
+
+> **Licence.** C5MK is CC BY-NC-SA 4.0 (non-commercial), which can't be mixed with this project's GPL-3.0. No C5MK code is used here: the S3 side (`C5Parser.h`, `C5Link.*`) was written from the protocol document (`docs/LINK_PROTOCOL.md`), and the C5 firmware stays a separate, unmodified binary. This is not legal advice; for anything commercial, ask the C5MK author.
+
+The S3 reduces the ~1 kHz stream to one line per window (20 ms by default): `R,<ms of the C5 clock>,<v0>,…,<v7>` — the peak reading of each slot (0…1023, ~16 counts per dB, noise floor ≈ 116), so a short pass is still visible and the Bluetooth rate stays reasonable. Commands: `C5:PILOTS:<f0>,…,<f7>` (MHz, 0 = slot off; 5180–5917), `C5:OFF`, `C5:GAIN:<n>`, `C5:RATE:<ms>` (5–200), `C5:STATUS?` (last C5 status and link counters). The parser has a host test: `g++ -std=c++11 -Wall -I firmware/drone_scan_tool firmware/tests/c5parser_test.cpp -o /tmp/c5test && /tmp/c5test`.
+
+**Signal scale.** The 0–100 level of each pilot is relative to the noise floor: 100 = *N* dB above it, with N adjustable in ⚙ Réglages (**45 dB** by default, 15–60) to suit the timer's antennas — a sensitive antenna saturates, so widen the scale; a weak one, tighten it. The Entry/Exit thresholds are in this scale, and the app sends it to the S3 (`LAP:SPAN:<dB>`, sent before the thresholds and re-sent if the S3's `L,T` line reports another value). Changing it converts the thresholds (and the displayed history) so the detection doesn't change; it can't be changed during a race. Thresholds saved when the scale was fixed at 30 dB are converted once (70 → 47).
+
+**Pilot frequencies are checked down to the C5.** Each pilot's channel is remembered by the app (with their settings) and shown under their name with the state of the chain. The C5 doesn't report its frequency list, but every record it sends says which slots it measures, so every 500 ms the S3 compares the slots it asked for with the ones that come back and sends `V,<state>,<slots seen, hex>,<f0>,…,<f7>` (state: 0 no pilot · 1 OK · 2 settling · 3 the C5 misses some slots · 4 the C5 is silent; `f` is the list the S3 holds). If the C5 doesn't follow, the S3 re-sends it the list; if the S3 doesn't hold the app's list (reboot, lost command), the app re-sends it. `C5:SYNC?` returns the last `V,…` line. This proves *which slots* are measured, not the exact MHz inside the C5 — the C5 can't be asked for that.
+
+**Lap detection on the S3.** The S3 itself applies the Entry/Exit thresholds to those windows (`LapEngine.h`: noise-floor tracking, 0–100 scale, hysteresis) and keeps the passes of the current race in PSRAM, timestamped with the C5 clock. A lost Bluetooth/USB link therefore loses nothing: the web app receives passes live (`L,P,…` / `L,E,…`) and, after a reconnection, reads back what it missed (`LAP:DUMP`, `LAP:HIST`). The thresholds are sent by the app (`LAP:CFG:<e0>,<x0>,…` — on every change, on connection and at the start); `LAP:START:<t0>` / `LAP:STOP` / `LAP:STATE?` control the race: just before the beep the app sends the exact instant of the beep converted to the C5 clock (`t0`, including the phone's audio output latency), so the race's zero is the beep itself whatever the time the command takes to arrive (a plain `LAP:START` anchors on the command's arrival instead). The S3 keeps the *raw* list of passes — the minimum hole-shot time, the minimum lap time (both set per track) and the passes removed by hand are applied by the app, so they can still be changed afterwards. **Hole shot and laps:** the first pass after the beep is the *hole shot* (beep → first pass), shown apart; lap 1 runs from the first to the second pass, lap 2 from the second to the third, and so on (in Race mode, "laps" doesn't count the hole shot). The web app falls back to detecting locally if the S3 firmware has no `LAP:` support. The passes live in RAM: they survive a link loss, not a reset or power cut of the S3. The engine has a host test: `g++ -std=c++11 -Wall -I firmware/drone_scan_tool firmware/tests/lapengine_test.cpp -o /tmp/laptest && /tmp/laptest`. Protocol details are in `firmware/drone_scan_tool/C5Link.h`.
+
+**Band sweep (Scanner view).** Unless a pilot is active, the S3 sweeps the range by groups of 8 frequencies (`P` command), waits for the new list to take effect, drops the first readings, then averages ~10 ms per frequency, and prints the historical stream `<MHz>:<value>` + `EOS`. `STEP:`, `RANGE:`, `FOCUS:` and `SCALE:` work as before (`CAL:` is stored but has no effect: it was a per-channel RX5808 calibration). The C5 only covers **5180–5917 MHz**, so Boscam E7/E8 (5925/5945) and anything above 5917 are not swept. Active pilots (`C5:PILOTS`) take priority and suspend the sweep.
+
+**Status:** the C5 firmware was verified alone over USB, and the parser against synthetic frames. The UART link between the S3 and the C5, the sweep, and real signals from a video transmitter are not verified on hardware yet.
 
 ## Serial protocol
 
@@ -81,11 +104,10 @@ Output, 115200 baud, one message per line:
 
 | Line                                 | Meaning                                |
 |--------------------------------------|----------------------------------------|
-| `5658:123`                           | RSSI measurement (frequency MHz:value) |
-| `EOS`                                | End of a full sweep                    |
+| `5658:123`                           | Sweep reading (MHz:value), `EOS` ends a sweep |
+| `R,<ms>,<v0>,…,<v7>`                 | Pilot signal peaks (see above)         |
 | `BOOT:...`                           | Boot information                       |
 | `ACK:...`                            | Command acknowledgement                |
-| `DIAG:...`                           | RSSI diagnostic                        |
 | `{"id":...}`                         | Drone beacon detected or updated       |
 | `{"event":"timeout","id":"..."}`     | Beacon expired (30 s without a frame)  |
 
@@ -93,77 +115,68 @@ Supported commands:
 
 | Command         | Effect                                 |
 |-----------------|----------------------------------------|
-| `STEP:1/2/5`    | Scan resolution in MHz                 |
-| `SCALE:min,max` | Y-axis scale                           |
-| `RANGE:...`     | Sweep range                            |
-| `CAL:...`       | Calibration                            |
-| `FOCUS:XXXX`    | Focus mode on a band                   |
-| `FOCUS:OFF`     | Back to normal scan                    |
-| `DIAG`          | RSSI diagnostic                        |
-| `BACKPACK:PHRASE:<text>` | Set the Timer Backpack binding phrase (see below) |
-| `BACKPACK:PHRASE?` | Read back the binding phrase stored on this ESP |
-| `MODE:BACKPACK` | Switch into Timer Backpack mode and reboot |
+| `STEP:1/2/5`, `RANGE:min,max`, `FOCUS:XXXX` / `FOCUS:OFF`, `SCALE:min,max`, `CAL:...` | Band sweep settings |
+| `C5:PILOTS:...`, `C5:OFF`, `C5:GAIN:n`, `C5:RATE:ms`, `C5:STATUS?` | C5 receiver, see above |
+| `BLE:PHY:1M` / `2M` / `CODED` | Ask for a Bluetooth PHY (answer: `ACK:BLEPHY=<1M|2M|CODED>`) |
+| `BLE:PHY?`      | Current Bluetooth PHY                  |
 
 ## Supported drone protocols
 
 - DGAC France (order of 27/12/2019, OUI `6A:5C:35`)
-- EU Remote ID ASTM F3411-22a (OUI `FA:0B:BC`, subtype `0x0D`)
+- EU Remote ID ASTM F3411-22a: Wi-Fi **beacons** (vendor element OUI `FA:0B:BC`, type `0x0D`, then a one-byte message counter, then the message pack) and Wi-Fi **NAN action frames** (to `51:6F:9A:01:00:00`, service `org.opendroneid.remoteid`) — parsed in `RidFrames.h`
 - EU Remote ID ASTM F3411-19, legacy version (OUI `5F:04:01`)
 
-> ⚠️ **EU Remote ID detection is not reliable yet.** Some beacons may be missed or decoded incorrectly.
+> ⚠️ **EU Remote ID detection has not been checked against a real drone yet.** Three defects found by comparing with the OpenDroneID reference library were fixed: the beacon's message counter byte was taken for the pack header (so packs were only decoded by luck), packs longer than 128 bytes were dropped (buffer now 240), and NAN action frames were ignored. The frame extraction has a host test (`firmware/tests/ridframes_test.cpp`); the DGAC format has not been reviewed.
 
-The sniffer listens on a single Wi-Fi channel at a time (channel 6 by default, configurable via `WIFI_SNIFFER_CHANNEL`), so it only sees beacons transmitted on that channel.
+The sniffer listens on a single Wi-Fi channel at a time (channel 6 by default, configurable via `WIFI_SNIFFER_CHANNEL`), so it only sees frames transmitted on that channel.
 
-## RotorHazard Timer Backpack mode
+## Backpack built into the S3 (alternative to the C3)
 
-This firmware can also act as a **RotorHazard Timer Backpack**: a USB-serial ⇄ ESP-NOW bridge between RotorHazard and the pilots' VRx backpacks, used for race timing. In that role it:
+The web app's connection window offers three choices: **built into the timer (S3)**, **ESP32-C3 over Bluetooth**, or **none** (stored on the S3: `BACKPACK:MODE=INT|EXT|NONE`). In built-in mode the S3 talks to the goggles itself over ESP-NOW (`IntBackpack.cpp`): same text commands as the C3 (`LAPTIMER:OSD:<pilot phrase>|<text>`, `BACKPACK:PHRASE:…`, `BACKPACK:BIND`) plus `BACKPACK:VTX:<pilot phrase>|<index>`; radio events come back as `BP,DVR,<0|1>` and `BP,VTX,<hex>`. Each frame is sent once at the normal 1 Mb/s rate (receivers without LR) and once in Wi-Fi Long Range. When sending to a pilot, the S3 temporarily takes the pilot's UID as its own MAC address, as the official backpack does (goggles only accept frames coming from their UID).
 
-- Connects to the RotorHazard server over USB serial at 460800 baud, speaking the ExpressLRS [MSP backpack protocol](https://github.com/ExpressLRS/Backpack) (RotorHazard's [VRxC_ELRS plugin](https://github.com/i-am-grub/VRxC_ELRS), RotorHazard v4.1.0+).
-- Talks to pilots' VRx backpacks over ESP-NOW to show race stage, start, lap results, positions and gap times on their goggles' OSD. Currently only HDZero goggles with a built-in backpack are supported upstream.
-- Forwards the race director's `DVR Rec` switch (start/stop race) and VTx channel changes (`MSP_SET_VTX_CONFIG`, sent when the radio changes the pilot's video channel) from the transmitter's backpack to RotorHazard.
+The S3 has a single Wi-Fi radio: the drone-beacon sniffer listens on channel 6 and the backpack uses channel 1. The radio moves to channel 1 while pilots are active (Laptimer tab open) or for a few seconds after a backpack command, so **beacons are not received during a Laptimer session**. `BACKPACK:STATUS?` reports the radio state, channel and MAC. Not yet checked on hardware.
 
-It's **adapted from the official [ExpressLRS Backpack](https://github.com/ExpressLRS/Backpack) firmware** (`src/Timer_main.cpp` and its small device/LED/button/MSP helpers), trimmed to just this bridge — the Wi-Fi OTA update/captive-portal path and the ESP8266 targets were dropped, since this is ESP32-S3-only and already has a USB flashing workflow. That's also why this project is GPL-3.0, not MIT: see [LICENSE](LICENSE).
+## Timer Backpack firmware (ESP32-C3)
 
-It's a **mode switch, not a reflash**. The RX5808 spectrum sweep stops in this mode — nowhere to show its output while Serial is the MSP link to RotorHazard — but the drone-beacon sniffer keeps running, time-shared with ESP-NOW on the one 2.4 GHz radio: mostly on the ESP-NOW channel (so DVR-Rec/VTx-config forwarding stays responsive), with brief regular hops over to the sniffer's channel to catch beacons. ESP-NOW traffic arriving during a hop is simply missed, same as a dropped packet — fine for race control and VTx relay, since no lap timing rides on that link. Not yet verified against a live RotorHazard connection (same open question as the detected-beacon JSON interleaved on the MSP serial line below).
+`firmware/backpack_c3/` is a **Timer Backpack** for an ESP32-C3 board: a bridge between the pilots' VRx backpacks (goggles) and either the Laptimer web app (Bluetooth) or RotorHazard (USB serial, MSP). It:
 
-Verified compatible with a genuine ExpressLRS Timer Backpack (same phrase, side by side) on a few details that aren't obvious from the official source and silently don't work otherwise: the version reply must be the ASCII string `"1.5.5"`, not raw bytes; the ESP-NOW group address must have its first byte's LSB cleared *everywhere* it's used (not just for the device's own MAC), or peer filtering silently drops real traffic; and the Wi-Fi channel must be pinned (1) explicitly, since this board — unlike every other device in this ecosystem — also runs Wi-Fi in a different role (the drone sniffer) and can't rely on whatever channel the radio happens to default to.
+- Pushes text into a pilot's goggles OSD over ESP-NOW (lap times, race number, `GO`…), exactly as RotorHazard's [VRxC_ELRS plugin](https://github.com/i-am-grub/VRxC_ELRS) does (`MSP_ELRS_SET_OSD`: clear / write string / draw). A message can have several lines separated by `~`, from top to bottom.
+- Relays the race director's `DVR Rec` switch and the VTx channel changes from the transmitter's backpack **as MSP frames, on both USB (RotorHazard) and Bluetooth (the web app)** — Bluetooth is a second MSP link, equivalent to USB. The web app starts/stops the Laptimer on `DVR Rec` and shows the VTx channel in the status bar. Not tested with a real radio here.
+- Accepts MSP frames on Bluetooth exactly like on USB (`$X<…`, mixed with the text commands below), so the web app can do what RotorHazard's plugin does: `MSP_ELRS_SET_SEND_UID` to target a pilot, then `MSP_SET_VTX_CONFIG` (one byte: channel index 0–47 in the standard A,B,E,F,R,L table, from the ELRS Backpack source) to set the channel of that pilot's goggles. In the Laptimer, choosing a pilot's channel sends it to their goggles when the backpack is connected and the pilot has a bind phrase. The index → channel mapping is taken from the Backpack source comment and not yet checked against real goggles.
+- Speaks the ExpressLRS [MSP backpack protocol](https://github.com/ExpressLRS/Backpack) over USB at 460800 baud, like an official Timer Backpack (RotorHazard v4.1.0+). The USB link to RotorHazard has not been verified against a live RotorHazard here; the version request (`1.5.5`) and the OSD path were checked with a script.
 
-### A quirk of this board worth knowing: opening the port resets it
+It's **adapted from the official [ExpressLRS Backpack](https://github.com/ExpressLRS/Backpack) firmware** (`src/Timer_main.cpp` and its small device/LED/button/MSP helpers), trimmed to just this bridge — the Wi-Fi OTA update/captive-portal path and the ESP8266 targets were dropped. That's also why this project is GPL-3.0, not MIT: see [LICENSE](LICENSE).
 
-This board is a real UART bridge, not native USB — and merely *opening* the serial port, or changing its baud rate, toggles DTR/RTS enough to reset the chip's EN pin (confirmed directly: both RotorHazard connecting and just changing the baud in the web app did this, every time, before a single byte was exchanged). So "the board is currently running in mode X" isn't really a thing from the host's point of view: any client that connects causes a reboot first.
+### Flashing
 
-That's exactly why the mode is persisted to **flash** (survives everything, including a real power cycle) rather than RTC memory (which this reset clears, same as a power cycle would) — see the note on `backpackSetPersistedMode()` in `TimerBackpack.h`. Practical upshot: switch to backpack mode **once**, explicitly (`MODE:BACKPACK`, or the Timer Backpack panel's button) before ever connecting RotorHazard to it. From then on, every time RotorHazard (or anything else) opens the port, the board resets and reboots straight into backpack mode — correctly, every time — because that's what's saved, not because anything "detected" RotorHazard. Switch back with `MODE:SCAN` (or the panel button) when you want the scanner again.
+```
+cd firmware/backpack_c3
+arduino-cli compile --fqbn esp32:esp32:esp32c3:CDCOnBoot=cdc .
+arduino-cli upload  -p <port> --fqbn esp32:esp32:esp32c3:CDCOnBoot=cdc .
+```
 
-The firmware also recognises a couple of signals during a session without needing a persisted-mode reboot:
-
-- **In backpack mode**, the web app sends a dedicated `SCANAPP:HELLO` line the moment you hit CONNECTER — a deliberate, unambiguous marker, and the *only* thing (besides the explicit `MODE:SCAN` command) that switches back to scan mode on its own. It used to also guess from command prefixes (`RANGE:`, `STEP:`, …) as a "secondary check", but that was dropped: with RotorHazard connected, there's no way to know its exact traffic won't coincidentally match one of those prefixes, and an unwanted switch back to scan mid-session is a worse failure mode than requiring the one deliberate marker. Since connecting always resets the board anyway, the web app's `connect()` just tries the baud *you* selected, and retries the other one automatically if nothing answers.
-- **In scan mode**, any byte starting an MSP frame (`$`) switches straight to backpack mode — but RotorHazard always talks at 460800 (fixed by the ExpressLRS protocol) while scan mode listens at 115200, so this specific trigger won't actually fire from a real RotorHazard connection; its bytes just arrive garbled at the wrong baud. It's really the persisted-mode mechanism above that makes the RotorHazard case work, not this.
+`USB CDC On Boot` must be enabled: the USB port is the MSP link. The status LED and the bind button default to GPIO 8 and GPIO 9 (usual on small C3 boards — adjust in `config.h`). The sketch uses ~91 % of the default partition. If the board doesn't show up over Bluetooth right after flashing, reset it once (unplug/replug).
 
 ### Pairing
 
-Real ExpressLRS/RotorHazard backpacks pair by sharing a **binding phrase**: both ends hash it into the same ESP-NOW group address. This firmware computes that hash the same way the ExpressLRS Configurator does, so it pairs with any officially-built backpack (e.g. HDZero goggles) given the same phrase:
+Real ExpressLRS/RotorHazard backpacks pair by sharing a **binding phrase**: both ends hash it into the same ESP-NOW group address, computed here the same way as the ExpressLRS Configurator (so it pairs with any officially-built backpack, e.g. HDZero goggles, given the same phrase). The phrase is stored on the ESP only (never in this repository — `config.h` only has a placeholder).
 
-1. While still in scan mode, send `BACKPACK:PHRASE:<your phrase>` over serial. The phrase itself is stored on the ESP (not just the address derived from it), so it survives reboots and can be read back later with `BACKPACK:PHRASE?` — the device replies to either with `ACK:PHRASE=<phrase>,UID=<12 hex digits>` (or just `ACK:PHRASE=<phrase>` for a plain read), so you can double-check both ends match. The web app's Timer Backpack panel does this automatically: it asks the ESP for its stored phrase every time you open the panel, rather than relying on anything remembered in the browser.
-2. Send `MODE:BACKPACK` to switch over (reboots at 460800 baud).
+Set it from the web app (Outils → "Backpack (C3)" while the backpack is connected over Bluetooth), or with `BACKPACK:PHRASE:<phrase>`; the device answers `ACK:PHRASE=<phrase>,UID=<12 hex digits>` so both ends can be compared, `BACKPACK:PHRASE?` reads it back, and **the backpack restarts** when it changes — the VRx only accepts packets whose *source* address is its own UID, and the radio's source address is fixed at boot.
 
-Alternatively, pair interactively without knowing a phrase: put both devices into binding mode (send `BACKPACK:BIND` over serial, or the `MSP_ELRS_BACKPACK_SET_MODE 'B'` command from RotorHazard) and they'll adopt each other's address — the same fallback the official firmware uses when no phrase was pre-flashed. The device replies `ACK:BIND=OK,UID=...` once paired, or `ACK:BIND=TIMEOUT` after 2 minutes with no peer.
+Alternatively, pair interactively without a phrase: put both devices into binding mode (`BACKPACK:BIND`, the BOOT/bind button, or `MSP_ELRS_BACKPACK_SET_MODE 'B'` from RotorHazard). The device replies `ACK:BIND=OK,UID=...` once paired, or `ACK:BIND=TIMEOUT` after 2 minutes with no peer.
 
-### Controls in this mode
+### Bluetooth commands
 
-Everything is reachable over serial alone, no physical button needed:
+| Command | Effect |
+|---------|--------|
+| `SCANAPP:HELLO` | Handshake sent by the web app (answer `ACK:HELLO=BACKPACK`) |
+| `BACKPACK:PHRASE:<text>` / `BACKPACK:PHRASE?` | Set / read the binding phrase |
+| `BACKPACK:BIND` | Enter binding mode |
+| MSP frames (`$X<…`) | Same as on USB: forwarded to the goggles (`SET_SEND_UID`, `SET_OSD`, `SET_VTX_CONFIG`, …); answers (version, DVR Rec, VTx) come back as MSP frames |
+| `LAPTIMER:OSD:<pilot phrase>\|<text>` | Show text on that pilot's OSD (`~` = new line); answer `ACK:OSD=SENT` (all packets acknowledged by the goggles' radio) or `ESPNOW_FAIL` |
+| `BLE:PHY:1M` / `2M` / `CODED`, `BLE:PHY?` | Bluetooth PHY, see above |
 
-| Action                          | Effect                                   |
-|----------------------------------|-------------------------------------------|
-| Send `BACKPACK:BIND` over serial | Enter binding mode                        |
-| Send `MODE:SCAN` over serial     | Switch back to scan mode and reboot       |
-| Status LED fast blink            | Binding mode (if you have visual access to it) |
-| Status LED brief blip            | ESP-NOW activity                          |
-
-If the board's BOOT button (GPIO 0) happens to be reachable, a short press does the same as `BACKPACK:BIND`, and holding it 1.5 s does the same as `MODE:SCAN` — purely a convenience, never required.
-
-The RX5808 wiring is unused in this mode — leaving it connected is harmless.
-
-> Note: the bind phrase and group address are the only things still persisted to flash in this mode (via the ESP32 Arduino core's `EEPROM` library, which stores them in an NVS namespace — no separate `eeprom` partition needed). That NVS partition is small (20 KB) and seems to corrupt if written to very often across many mode switches, going silent on both bauds until the flash is fully erased and reflashed (`Erase All Flash Before Sketch Upload: Enabled`, once). If serial output ever goes completely silent after a lot of back-and-forth testing, that's the fix.
+Only the characters the goggles' font can draw are safe (the web app sends upper-case letters, digits, space, `.`, `:`, `-`); anything else shows as a cross.
 
 ## Disclaimer
 
@@ -171,4 +184,4 @@ This tool is passive: it only listens. Check your local regulations on receiving
 
 ## License
 
-GPL-3.0-only — see [LICENSE](LICENSE). (Changed from MIT when [Timer Backpack mode](#rotorhazard-timer-backpack-mode) brought in GPL-3.0 code adapted from the ExpressLRS Backpack project.)
+GPL-3.0-only — see [LICENSE](LICENSE). (Changed from MIT when the [Timer Backpack firmware](#timer-backpack-firmware-esp32-c3) brought in GPL-3.0 code adapted from the ExpressLRS Backpack project.)
