@@ -33,6 +33,7 @@
 #include "C5Link.h"
 #include "RidFrames.h"
 #include "IntBackpack.h"
+#include "RaceCtl.h"
 #include <Preferences.h>
 #include <WiFi.h>
 #include "esp_wifi.h"
@@ -533,6 +534,7 @@ void checkCommand() {
   bleUartPhyPoll();
   c5LinkPoll();
   ibpPoll();
+  racePoll();
   while (Serial.available()) {
     char c = (char)Serial.read();
     if (c=='\n'||c=='\r') {
@@ -592,6 +594,7 @@ void handleCommand(const char* cmd) {
   }
   if (bleUartHandlePhyCommand(cmd)) return;
   if (c5LinkHandleCommand(cmd)) return;
+  if (raceHandleCommand(cmd)) return;
   if (ibpHandleCommand(cmd)) return;
   // Marqueur envoyé par l'appli web juste après connexion.
   if (strcmp(cmd,"SCANAPP:HELLO")==0) { Serial.println("ACK:HELLO=SCAN"); return; }
@@ -669,6 +672,7 @@ void setup() {
   esp_wifi_set_promiscuous(true);
   esp_wifi_set_channel(WIFI_SNIFFER_CHANNEL, WIFI_SECOND_CHAN_NONE);
   ibpBegin(snifferRestore, WIFI_SNIFFER_CHANNEL);   // backpack intégré (radio partagée avec le sniffer)
+  raceBegin();                                      // course autonome : configuration en flash, tâche de course
 
   // Même ligne qu'avec le RX5808 (l'appli y relit pas, plage et échelle). Le
   // « plancher » ~116 est le bruit du C5 à son gain par défaut (doc C5MK).

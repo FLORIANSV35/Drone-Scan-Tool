@@ -58,6 +58,19 @@ bool c5LinkHandleCommand(const char *cmd);
 // Des pilotes sont actifs (liste C5:PILOTS non vide) : le Laptimer est utilisé.
 bool c5LinkPilotsActive();
 
+// ── Interface avec la course autonome (RaceCtl) ──────────────────────
+// Un passage vient d'être détecté (slot, ms depuis le départ). Rappelé depuis la tâche du C5 : ne pas bloquer.
+void c5LinkSetPassListener(void (*cb)(uint8_t slot, uint32_t tMs));
+// Même effet que « C5:PILOTS: » (liste des fréquences). Renvoie true si au moins un pilote est actif.
+bool c5ApplyPilots(const uint16_t f[8]);
+bool c5LapAvailable();
+bool c5LapClock(uint32_t *lastMs);          // horloge du C5 (ms) de la dernière fenêtre reçue ; false si aucune
+void c5LapStartAt(uint32_t t0);
+void c5LapStop();
+void c5LapSetThresholds(uint8_t slot, uint8_t entry, uint8_t exit);
+void c5LapSetSpan(float db);
+void c5LapSetFixedFloor(uint8_t slot, float counts);   // 0 = suivi automatique
+
 // Plage / pas du balayage (RANGE: et STEP: de l'appli), et liste de focus
 // (n = 0 : pas de focus, on balaie la plage).
 void c5SweepConfigure(uint16_t rangeMin, uint16_t rangeMax, uint8_t step);

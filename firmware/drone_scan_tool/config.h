@@ -14,6 +14,10 @@
 #define C5_UART_RX    18
 #define C5_UART_BAUD  921600
 
+// ── Buzzer du départ (course autonome) — -1 = aucun ─────────────
+//  Un buzzer actif ou passif sur ce GPIO (et GND) sonne 450 ms au « GO ».
+#define PIN_BUZZER -1
+
 // ── Plage de scan spectre (réglable depuis l'appli) ────────────
 #define FMIN       5645          // plage par défaut
 #define FMAX       5945

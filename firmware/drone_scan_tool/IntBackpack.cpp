@@ -1,6 +1,7 @@
 // Voir IntBackpack.h. Ce fichier n'a PAS la macro "#define Serial IO" du .ino : IO est le flux texte (BLE + USB).
 #include "IntBackpack.h"
 #include "C5Link.h"
+#include "RaceCtl.h"
 #include "BleUart.h"
 #include "msp.h"
 #include "msptypes.h"
@@ -17,7 +18,7 @@
 
 enum IbpMode : uint8_t { IBP_EXT = 0, IBP_INT = 1, IBP_NONE = 2 };
 enum IbpCmdKind : uint8_t { CMD_OSD, CMD_VTX, CMD_PHRASE, CMD_BIND };
-struct IbpCmd { uint8_t kind; char phrase[65]; char text[160]; };
+struct IbpCmd { uint8_t kind; uint8_t quiet; char phrase[65]; char text[160]; };
 struct IbpOut { char s[96]; };
 
 static volatile uint8_t s_mode = IBP_EXT;
@@ -184,7 +185,10 @@ static void handleRadioPacket(mspPacket_t &p) {
     }
     return;
   }
-  if (p.function == MSP_ELRS_BACKPACK_SET_RECORDING_STATE && p.payloadSize >= 1) out("BP,DVR,%d\n", p.payload[0] ? 1 : 0);
+  if (p.function == MSP_ELRS_BACKPACK_SET_RECORDING_STATE && p.payloadSize >= 1) {
+    out("BP,DVR,%d\n", p.payload[0] ? 1 : 0);
+    raceOnDvr(p.payload[0] != 0);          // le S3 lance / arrête la course si elle est autonome
+  }
   else if (p.function == MSP_SET_VTX_CONFIG) {
     char hex[33]; int n = p.payloadSize > 16 ? 16 : p.payloadSize;
     for (int i = 0; i < n; i++) snprintf(hex + i * 2, 3, "%02X", p.payload[i]);
@@ -219,7 +223,7 @@ static void ibpTask(void *) {
         out("ACK:BIND=START\n");
       } else if (s_radioOn) {
         uint8_t uid[6]; bool ok = toPilot(c, uid);
-        out("ACK:%s=%s,UID=%02X%02X%02X%02X%02X%02X\n", c.kind == CMD_OSD ? "OSD" : "VTX", ok ? "SENT" : "ESPNOW_FAIL",
+        if (!c.quiet) out("ACK:%s=%s,UID=%02X%02X%02X%02X%02X%02X\n", c.kind == CMD_OSD ? "OSD" : "VTX", ok ? "SENT" : "ESPNOW_FAIL",
             uid[0], uid[1], uid[2], uid[3], uid[4], uid[5]);
       }
     }
@@ -292,4 +296,15 @@ bool ibpHandleCommand(const char *cmd) {
     return true;
   }
   return false;
+}
+
+bool ibpOsdAvailable() { return s_mode == IBP_INT && s_cmdQ != nullptr; }
+
+void ibpQueueOsd(const char *phrase, const char *text) {
+  if (!s_cmdQ || !phrase || !phrase[0]) return;
+  IbpCmd c; memset(&c, 0, sizeof(c));
+  c.kind = CMD_OSD; c.quiet = 1;
+  strncpy(c.phrase, phrase, sizeof(c.phrase) - 1);
+  strncpy(c.text, text ? text : "", sizeof(c.text) - 1);
+  xQueueSend(s_cmdQ, &c, 0);
 }

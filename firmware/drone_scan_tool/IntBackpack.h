@@ -27,3 +27,9 @@ void ibpBegin(void (*restoreSniffer)(uint8_t channel), uint8_t snifferChannel);
 void ibpPoll();
 // true si la commande a été traitée par le backpack intégré.
 bool ibpHandleCommand(const char *cmd);
+// ── Pour la course autonome (RaceCtl) ──
+// true si le backpack intégré est le backpack choisi (BACKPACK:MODE=INT).
+bool ibpOsdAvailable();
+// Envoie un texte à l'OSD des lunettes d'un pilote (même texte que LAPTIMER:OSD, déjà nettoyé : majuscules, lignes
+// séparées par '~'). Sans accusé de réception imprimé. Utilisable depuis n'importe quelle tâche.
+void ibpQueueOsd(const char *phrase, const char *text);

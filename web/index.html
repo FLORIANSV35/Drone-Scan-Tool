@@ -734,6 +734,7 @@
   .lt-lap-del:hover { color: #dc2626; }
   .lt-pp-lap-row > span:first-child { flex: 1; }
   #lt-pp-removed { display: flex; flex-direction: column; gap: 2px; margin-top: 6px; }
+  #lt-s3auto-hint { font-size: 11px; color: var(--tx3); line-height: 1.5; margin-top: 6px; }
   #lt-span-hint { font-size: 11px; color: var(--tx3); line-height: 1.5; margin-top: 6px; }
   #lt-noise-hint { font-size: 11px; color: var(--tx3); line-height: 1.5; margin-bottom: 8px; }
   .lt-noise-actions { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
@@ -1669,6 +1670,11 @@
         <label class="lt-checkbox"><input type="checkbox" id="lt-voice"> 🔊 Annonces vocales</label>
       </div>
     </div>
+    <div class="lt-sp-section-label">Timer autonome</div>
+    <div class="lt-field">
+      <label class="lt-checkbox"><input type="checkbox" id="lt-s3auto"> 🤖 Le S3 mène la course (sans téléphone)</label>
+      <div id="lt-s3auto-hint" class="lt-hint"></div>
+    </div>
 
     <div class="lt-sp-section-label">Récepteur</div>
     <div class="lt-field">
@@ -2384,6 +2390,9 @@ async function startReading() {
         } else if (line.startsWith('L,')) {
           // Passages détectés par le S3 (voir ltOnLapLine dans le Laptimer)
           if (typeof window.ltOnLapLine === 'function') window.ltOnLapLine(line);
+        } else if (line.startsWith('RC,')) {
+          // Course menée par le S3 (voir ltOnRcLine dans le Laptimer)
+          if (typeof window.ltOnRcLine === 'function') window.ltOnRcLine(line);
         } else if (line.startsWith('{')) {
           handleDroneJSON(line);
         } else if (line.length > 0) {
@@ -4821,6 +4830,7 @@ document.getElementById('btn-flash-start').addEventListener('click', async () =>
         })),
       }));
     } catch (_) {}
+    if (window.ltS3Sync) window.ltS3Sync();   // la config du S3 autonome suit
   }
   function ltLoadLastSettings() {
     let saved;
@@ -5028,7 +5038,7 @@ document.getElementById('btn-flash-start').addEventListener('click', async () =>
     if (p.osdOn === false) { alert('L\'OSD est désactivé pour ce pilote (case « OSD dans les lunettes »).'); return; }
     if (!bpReady()) { alert(bpMode === 'int' ? 'Backpack intégré : connecte d\'abord le timer.' : bpMode === 'none' ? 'Aucun backpack choisi (fenêtre de connexion).' : 'Backpack non connecté : utilise « ⚡ BACKPACK BT » dans la fenêtre de connexion.'); return; }
     // La réponse "ACK:OSD=SENT/ESPNOW_FAIL,UID=…" de l'ESP s'affiche dans la barre de statut.
-    ltSendOSD(p, 'GO\nTEST OSD');
+    ltSendOSD(p, 'GO\nTEST OSD', { force: true });
   });
   document.getElementById('lt-pp-save-profile').addEventListener('click', () => {
     const p = ltPilots.find(x => x.id === ltActivePilotId);
@@ -5184,6 +5194,7 @@ document.getElementById('btn-flash-start').addEventListener('click', async () =>
   }
   function ltSendOSD(p, text, opts = {}) {
     if (!p.bindPhrase || p.osdOn === false) return;
+    if (!opts.force && window.ltS3OsdByS3 && window.ltS3OsdByS3()) return;   // le S3 autonome envoie lui-même l'OSD de course
     // Tout message s'efface seul au bout de 3 s (un nouveau message remet le
     // compteur à zéro pour ne pas effacer le suivant trop tôt).
     clearTimeout(p.osdClearTimer);
@@ -5199,6 +5210,11 @@ document.getElementById('btn-flash-start').addEventListener('click', async () =>
   // Switch DVR-REC du radio (relayé par le backpack en BLE, voir
   // startReading() plus haut) : pilote le chrono comme un vrai appui START/STOP.
   window.ltOnDvrEvent = function (on) {
+    if (window.ltS3Active && window.ltS3Active()) {
+      // Le S3 autonome : avec le backpack intégré il a vu le switch lui-même ; sinon (backpack Bluetooth) on le lui transmet.
+      if (bpMode !== 'int') ltEspSend(on ? 'RACE:START' : 'RACE:STOP');
+      return;
+    }
     if (on) { if (!ltRaceRunning) ltBeginStaging(); }
     else { if (ltRaceRunning) ltStopRace(); }
   };
@@ -5698,6 +5714,7 @@ document.getElementById('btn-flash-start').addEventListener('click', async () =>
     window.ltSyncLapCfg();           // seuils Entry/Exit → détecteur du S3
     window.ltSyncNoise();            // bruit de fond figé de chaque canal → détecteur du S3
     ltEspSend('LAP:STATE?');         // le S3 sait-il détecter ? course en cours ? (réponse « L,T,… »)
+    if (window.ltS3Probe) window.ltS3Probe();   // sait-il mener la course seul ? (réponse « RC,T,… »)
   };
   window.ltSyncC5IfActive = function () {
     if (document.getElementById('tab-laptimer').classList.contains('active')) window.ltSyncC5();
@@ -5835,6 +5852,7 @@ document.getElementById('btn-flash-start').addEventListener('click', async () =>
   // détection reste locale, comme avant.
   let ltEspLap = false;          // le S3 a répondu à LAP:STATE? : il sait détecter les passages
   let ltRaceEsp = false;         // la course en cours est détectée par le S3
+  let ltRaceS3 = false;          // … et c'est le S3 qui la mène (départ, fin, OSD) : voir « S3 autonome »
   let ltRaceEspT0 = null;        // horloge du C5 (ms) au départ de la course, annoncée par le S3
   let ltRaceLocalStart = 0;      // performance.now() à l'appui sur le départ
   let ltEspStopPending = false;  // STOP pressé pendant une coupure : à transmettre au S3 dès la reconnexion
@@ -5871,6 +5889,7 @@ document.getElementById('btn-flash-start').addEventListener('click', async () =>
       if (i < ltPilotCount && p) parts.push(Math.round(p.entry), Math.round(p.exit)); else parts.push(101, 100);
     }
     ltEspSend('LAP:CFG:' + parts.join(','));
+    if (window.ltS3Sync) window.ltS3Sync();
   };
   let ltLapCfgTimer = null;
   function ltScheduleLapCfg() { // pendant un glissement de seuil : au plus un envoi toutes les 100 ms
@@ -5952,6 +5971,7 @@ document.getElementById('btn-flash-start').addEventListener('click', async () =>
   }
   function ltEspPreStart(startAt) {
     ltRaceEsp = ltEspLap && ltEspLink();
+    ltRaceS3 = false;
     ltRaceEspT0 = null; ltRaceEspLag = 0; ltEspStopPending = false;
     ltEspPreAt = performance.now(); ltEspStateAt = ltEspPreAt;
     ltEspBeepAt = startAt + ltAudioOutLatencyMs();   // quand le bip sera audible
@@ -5984,7 +6004,7 @@ document.getElementById('btn-flash-start').addEventListener('click', async () =>
       ltSpanSentAt = performance.now();
       ltEspSend('LAP:SPAN:' + ltSpanDb); window.ltSyncLapCfg();
     }
-    if (ltEspStopPending && st.st >= 1) ltEspSend('LAP:STOP');
+    if (ltEspStopPending && st.st >= 1) ltEspSend(ltRaceS3 ? 'RACE:STOP' : 'LAP:STOP');
     if (ltRaceEsp && ltRaceEspT0 == null && st.st === 2) ltEspOnStartAck(st.t0); // l'accusé de départ s'était perdu
     if (ltRaceEspT0 == null || st.t0 !== ltRaceEspT0) return;                     // pas la course de l'appli
     ltPilots.slice(0, ltPilotCount).forEach((p, i) => {
@@ -6062,6 +6082,211 @@ document.getElementById('btn-flash-start').addEventListener('click', async () =>
     const now = performance.now();
     if (link && now - ltEspStateAt > (ltRaceEspT0 == null ? 1000 : 5000)) { ltEspStateAt = now; ltEspSend('LAP:STATE?'); }
   }
+
+
+  // ═══ S3 autonome ═══════════════════════════════════════════════════════
+  // Le S3 garde la configuration (pilotes, fréquences, bind phrases, seuils, réglages du track) et mène la course
+  // seul : départ par le switch DVR du radio (ou le bouton START), délai aléatoire, hole shot / tours, fin de course,
+  // OSD. Il conserve les 2 dernières courses. L'appli, quand elle est connectée, envoie la config puis ne fait que
+  // suivre : elle affiche les passages (« L,P,… » comme avant), annonce à la voix et enregistre la course.
+  //   App → S3 : RACE:N / PILOT / SET / AUTO / TIME, RACE:START, RACE:STOP, RACE:STATE?, RACE:RESULTS?
+  //   S3 → App : RC,T,état,n°course,auto,pilotes · RC,A,STAGING|START|STOP|ERR · RC,R/P/Q/REND (2 dernières courses)
+  const LT_S3AUTO_KEY = 'dst_lt_s3auto';
+  let ltS3Auto = false;
+  try { ltS3Auto = localStorage.getItem(LT_S3AUTO_KEY) === '1'; } catch (_) {}
+  let ltS3Cap = false;               // le S3 a répondu à RACE:STATE? : il sait mener la course
+  let ltS3WantCfg = false;           // config à (re)envoyer dès la prochaine réponse
+  let ltS3State = 0;                 // 0 repos · 1 départ · 2 course
+  let ltS3StageTimer = null, ltS3SyncTimer = null;
+  let ltS3StopFromDevice = false;    // l'arrêt vient du S3 : inutile de le lui renvoyer
+  window.ltS3Active = function () { return ltS3Auto && ltS3Cap && ltEspLink(); };
+  window.ltS3OsdByS3 = function () { return window.ltS3Active() && bpMode === 'int'; };
+  window.ltS3Probe = function () { ltS3WantCfg = true; ltEspSend('RACE:STATE?'); };
+
+  function ltS3Clean(t) { return String(t || '').replace(/[|\r\n]/g, ' ').trim(); }
+  function ltS3SendConfig() {
+    clearTimeout(ltS3SyncTimer); ltS3SyncTimer = null;
+    if (!ltEspLink() || !ltS3Cap) return;
+    const S = ltCurSettings(), act = ltActiveTrack();
+    ltEspSend('RACE:N:' + ltPilotCount);
+    for (let i = 0; i < 8; i++) {
+      const p = ltPilots[i], shown = !!p && i < ltPilotCount;
+      const f = shown && p.channel >= 5180 && p.channel <= 5917 ? p.channel : 0;
+      ltEspSend(`RACE:PILOT:${i}|${f}|${shown ? Math.round(p.entry) : 101}|${shown ? Math.round(p.exit) : 100}|` +
+                `${shown && p.osdOn !== false ? 1 : 0}|${shown ? ltS3Clean(p.name).slice(0, 24) : ''}|${shown ? ltS3Clean(p.bindPhrase).slice(0, 64) : ''}`);
+    }
+    ltEspSend(`RACE:SET:${S.mode === 'race' ? 1 : 0}|${ltLapsToWin()}|${Math.round(ltMinHoleshotMs())}|${Math.round(ltMinLapMs())}|` +
+              ltS3Clean(act ? act.track.name : '').slice(0, 24));
+    ltEspSend('RACE:AUTO:' + (ltS3Auto ? 1 : 0));
+    ltEspSend('RACE:TIME:' + Math.floor(Date.now() / 1000));
+  }
+  // Pendant une série de changements (glissement d'un seuil, saisie) : un seul envoi, un peu après le dernier.
+  window.ltS3Sync = function () {
+    if (!ltS3Cap) return;
+    clearTimeout(ltS3SyncTimer);
+    ltS3SyncTimer = setTimeout(ltS3SendConfig, 600);
+  };
+  window.ltS3Hint = function () {
+    const el = document.getElementById('lt-s3auto-hint'), cb = document.getElementById('lt-s3auto');
+    if (!el || !cb) return;
+    cb.checked = ltS3Auto;
+    el.textContent = !ltEspLink() ? 'Connecte le timer pour l\'activer.'
+      : !ltS3Cap ? 'Ce timer ne sait pas mener la course seul (firmware sans mode autonome).'
+      : ltS3Auto ? 'Actif : le S3 garde la config, démarre sur le switch DVR du radio (ou START), envoie l\'OSD (backpack intégré) et garde les 2 dernières courses. L\'appli suit et enregistre.'
+      : 'Le S3 garde la config mais ne mène pas la course : c\'est l\'appli qui la mène.';
+  };
+  document.getElementById('lt-s3auto').addEventListener('change', (e) => {
+    ltS3Auto = e.target.checked;
+    try { localStorage.setItem(LT_S3AUTO_KEY, ltS3Auto ? '1' : '0'); } catch (_) {}
+    ltS3SendConfig();
+    window.ltS3Hint();
+  });
+
+  // START pressé avec le S3 autonome : il fait le délai, l'annonce et le départ, l'appli suit (RC,A,…).
+  window.ltS3BeginStaging = function () {
+    const btn = document.getElementById('lt-race-stopstart');
+    btn.disabled = true;
+    document.getElementById('lt-race-status').textContent = 'Prépare-toi…';
+    ltS3SendConfig();
+    ltEspSend('RACE:START');
+    clearTimeout(ltS3StageTimer);
+    ltS3StageTimer = setTimeout(() => {   // départ jamais confirmé (liaison perdue ?) : on rend la main
+      if (!ltRaceRunning) { btn.disabled = false; document.getElementById('lt-race-status').textContent = 'Le S3 n\'a pas confirmé le départ.'; ltEspSend('RACE:STATE?'); }
+    }, 12000);
+  };
+  function ltS3Err(code) {
+    clearTimeout(ltS3StageTimer);
+    document.getElementById('lt-race-stopstart').disabled = false;
+    document.getElementById('lt-race-status').textContent = {
+      BUSY: 'Une course est déjà en cours sur le S3.',
+      NO_ENGINE: 'Le S3 n\'a pas de détection (C5 absent ?).',
+      NO_PILOTS: 'Aucun pilote avec une fréquence : règle les canaux.',
+      NO_SIGNAL: 'Le C5 n\'envoie pas encore de signal : réessaie dans un instant.',
+    }[code] || ('Le S3 refuse le départ (' + code + ').');
+    if (code === 'BUSY') ltEspSend('RACE:STATE?');
+  }
+  function ltS3OnStaging(n) {
+    ltRaceNum = n; ltRaceAnnounce = `${ltOsdTrackPrefix()}RACE ${n}`;
+    ltUnlockAudio();
+    document.getElementById('lt-race-stopstart').disabled = true;
+    document.getElementById('lt-race-status').textContent = 'Prépare-toi…';
+    clearTimeout(ltS3StageTimer);
+    ltS3StageTimer = setTimeout(() => {
+      if (!ltRaceRunning) { document.getElementById('lt-race-stopstart').disabled = false; ltEspSend('RACE:STATE?'); }
+    }, 12000);
+  }
+  // GO : le S3 donne l'instant du zéro (horloge du C5). On passe en course « détectée par le S3 », comme avant,
+  // sans envoyer de départ ni d'OSD (c'est fait), ni de bip (OSD « GO » / buzzer du S3).
+  function ltS3OnStart(n, t0) {
+    clearTimeout(ltS3StageTimer);
+    document.getElementById('lt-race-stopstart').disabled = false;
+    if (ltRaceRunning) return;
+    ltRaceNum = n; ltRaceAnnounce = `${ltOsdTrackPrefix()}RACE ${n}`;
+    ltRaceEsp = true; ltRaceS3 = true; ltEspStopPending = false;
+    const now = performance.now();
+    ltRaceEspT0 = t0; ltEspSentT0 = t0; ltRaceEspLag = 0;
+    ltEspPreAt = now; ltEspBeepAt = now; ltEspZeroLocal = now; ltEspStateAt = now;
+    ltStartRace();
+  }
+  function ltS3OnStop(n, dur) {
+    clearTimeout(ltS3StageTimer);
+    document.getElementById('lt-race-stopstart').disabled = false;
+    if (ltRaceRunning && ltRaceS3) {
+      ltS3StopFromDevice = true;
+      try { ltStopRace(dur > 0 ? dur : undefined); } finally { ltS3StopFromDevice = false; }
+    } else if (!ltRaceRunning) {
+      document.getElementById('lt-race-status').textContent = 'Arrêtée';
+    }
+    setTimeout(() => ltEspSend('RACE:RESULTS?'), 1500);   // la course suivie en direct est enregistrée : le S3 peut la libérer
+  }
+  function ltS3OnState(state, n, auto) {
+    const first = !ltS3Cap;
+    ltS3Cap = true; ltS3State = state;
+    if (ltS3WantCfg) {
+      ltS3WantCfg = false;
+      ltS3SendConfig();
+      ltEspSend('RACE:RESULTS?');
+    }
+    if (ltEspStopPending && state >= 1 && ltRaceS3) ltEspSend('RACE:STOP');
+    if (!ltRaceRunning && state >= 1) {
+      document.getElementById('lt-race-status').textContent = state === 1 ? 'Départ en cours sur le S3…' : `Course ${n} en cours sur le S3`;
+    }
+    if (first) window.ltS3Hint();
+  }
+
+  // ── Les 2 dernières courses gardées par le S3 : on récupère celles que l'appli n'a pas ──
+  let ltS3Res = null;
+  // Mêmes règles que la détection (hole shot après le temps mini, tour après le temps mini du précédent).
+  function ltS3Derive(raw, minHs, minLap) {
+    const cross = [];
+    raw.slice().sort((a, b) => a - b).forEach(t => {
+      if (cross.length === 0) { if (t >= minHs) cross.push(t); }
+      else if (t - cross[cross.length - 1] >= minLap) cross.push(t);
+    });
+    return cross;
+  }
+  function ltS3ImportResults(res) {
+    let added = 0;
+    res.recs.forEach(r => {
+      if (r.epoch > 0 && Math.abs(Date.now() / 1000 - r.epoch) > 86400 * 365) return;   // heure aberrante
+      const tsMs = r.epoch > 0 ? r.epoch * 1000 : Date.now();
+      const trk = ltTracks.find(t => !t.archived && t.name === r.track) || null;
+      let allKept = true;   // tous les pilotes de cette course sont chez nous : le S3 peut la libérer
+      Object.keys(r.pilots).forEach(k => {
+        const rp = r.pilots[k], slot = parseInt(k, 10), p = ltPilots[slot];
+        if (!p) { allKept = false; return; }
+        const id = `s3_${r.raceNum}_${r.epoch}_${slot}`;
+        const known = ltSessions.some(e => (e.races || []).some(x => x.id === id ||
+          (x.s3Num === r.raceNum && (e.name === p.name) && Math.abs(new Date(x.ts).getTime() - tsMs) < 12 * 3600 * 1000)));
+        if (known) return;
+        const cross = ltS3Derive(rp.raw, r.minHs, r.minLap);
+        const laps = []; for (let i = 1; i < cross.length; i++) laps.push(cross[i] - cross[i - 1]);
+        const run = {
+          id, ts: new Date(tsMs).toISOString(), raceNum: r.raceNum, s3Num: r.raceNum,
+          entry: rp.entry, exit: rp.exit, minHoleshot: r.minHs / 1000, minLap: r.minLap / 1000, startLag: 0, removed: [],
+          holeshot: cross.length ? cross[0] : null, laps, best: laps.length ? Math.min(...laps) : null,
+          span: r.span || ltSpanDb, hist: [],
+        };
+        p.raceRuns.push(run);
+        ltPersistRun(p, run, trk);
+        added++;
+      });
+      // Récupérée (ou déjà là) : le S3 l'efface, il ne garde que les courses que l'appli n'a pas encore.
+      if (allKept) ltEspSend('RACE:DEL:' + r.raceNum);
+    });
+    if (added) document.getElementById('lt-race-status').textContent = `${added} course${added > 1 ? 's' : ''} récupérée${added > 1 ? 's' : ''} depuis le S3`;
+  }
+  function ltS3OnResult(f) {
+    const n = (i) => parseInt(f[i], 10);
+    if (f[1] === 'R') {
+      if (!ltS3Res) ltS3Res = { recs: [] };
+      ltS3Res.recs[n(2)] = { raceNum: n(3), epoch: n(4), durMs: n(5), mode: n(6), laps: n(7), minHs: n(8), minLap: n(9),
+                             nPilots: n(10), span: n(11), noise: n(12), track: f.slice(13).join(','), pilots: {} };
+    } else if (f[1] === 'P' && ltS3Res && ltS3Res.recs[n(2)]) {
+      ltS3Res.recs[n(2)].pilots[n(3)] = { freq: n(4), entry: n(5), exit: n(6), nRaw: n(7), name: f.slice(8).join(','), raw: [] };
+    } else if (f[1] === 'Q' && ltS3Res && ltS3Res.recs[n(2)] && ltS3Res.recs[n(2)].pilots[n(3)]) {
+      const rp = ltS3Res.recs[n(2)].pilots[n(3)];
+      for (let i = 5; i < f.length; i++) { const v = parseInt(f[i], 10); if (!isNaN(v)) rp.raw.push(v); }
+    } else if (f[1] === 'REND') {
+      const res = ltS3Res; ltS3Res = null;
+      if (res) { res.recs = res.recs.filter(Boolean); if (!ltRaceRunning) ltS3ImportResults(res); }
+    }
+  }
+  window.ltOnRcLine = function (line) {
+    const f = line.split(',');
+    const n = (i) => parseInt(f[i], 10);
+    switch (f[1]) {
+      case 'T': ltS3OnState(n(2), n(3), n(4)); break;
+      case 'A':
+        if (f[2] === 'STAGING') ltS3OnStaging(n(3));
+        else if (f[2] === 'START') ltS3OnStart(n(3), n(4));
+        else if (f[2] === 'STOP') ltS3OnStop(n(3), n(4));
+        else if (f[2] === 'ERR') ltS3Err(f[3]);
+        break;
+      case 'R': case 'P': case 'Q': case 'REND': ltS3OnResult(f); break;
+      // H / L / F (hole shot, tour, vainqueur vus par le S3) : l'appli les recalcule elle-même à partir des passages.
+    }
+  };
 
   function ltIngest(p, raw, t, ms) {
     // Bruit de fond (même calcul que le S3, LapEngine.h) : descend vite, remonte lentement — et 10 fois plus
@@ -6254,7 +6479,7 @@ document.getElementById('btn-flash-start').addEventListener('click', async () =>
   document.getElementById('lt-span-plus').addEventListener('click', () => ltSetSpan(ltSpanDb + 5));
 
   const ltSettingsOverlay = document.getElementById('lt-settings-overlay');
-  function ltOpenSettings() { ltSyncSettingsUI(); ltRenderNoiseList(null); ltSettingsOverlay.style.display = 'flex'; }
+  function ltOpenSettings() { ltSyncSettingsUI(); if (window.ltS3Hint) window.ltS3Hint(); ltRenderNoiseList(null); ltSettingsOverlay.style.display = 'flex'; }
   function ltCloseSettings() { ltSettingsOverlay.style.display = 'none'; }
   document.getElementById('lt-settings-btn').addEventListener('click', ltOpenSettings);
   document.getElementById('lt-sp-close').addEventListener('click', ltCloseSettings);
@@ -6382,6 +6607,7 @@ document.getElementById('btn-flash-start').addEventListener('click', async () =>
   function ltBeginStaging() {
     ltUnlockAudio();
     const btn = document.getElementById('lt-race-stopstart');
+    if (window.ltS3Active && window.ltS3Active()) { window.ltS3BeginStaging(); return; }
     btn.disabled = true;
     document.getElementById('lt-race-status').textContent = 'Prépare-toi…';
     // Dès l'appui : annonce track + numéro de race sur l'OSD (pendant le
@@ -6435,7 +6661,7 @@ document.getElementById('btn-flash-start').addEventListener('click', async () =>
       ltSendOSD(p, `GO\n${ltRaceAnnounce}`);
     });
     ltRaceRunning = true;
-    ltStartBeep();
+    if (!ltRaceS3) ltStartBeep();   // course du S3 : le départ est donné par l'OSD / le buzzer du S3
     ltAcquireWakeLock();
     document.getElementById('lt-race-stopstart').textContent = '■ STOP';
     document.getElementById('lt-race-stopstart').classList.add('running');
@@ -6459,7 +6685,8 @@ document.getElementById('btn-flash-start').addEventListener('click', async () =>
       // Arrêt avec liaison : le S3 s'arrête de lui-même, c'est lui qui fait foi. Sans liaison (ou course gagnée),
       // on borne les passages à l'instant d'arrêt, estimé sur l'horloge locale (par rapport au zéro du S3) ; le S3 sera arrêté à la reconnexion.
       const rel = (typeof stopRel === 'number') ? stopRel : (link ? null : (performance.now() - ltEspZeroLocal));
-      ltEspSend('LAP:STOP');
+      if (ltRaceS3) { if (!ltS3StopFromDevice) ltEspSend('RACE:STOP'); }   // le S3 enregistre alors la course
+      else ltEspSend('LAP:STOP');
       ltEspStopPending = !link;
       shown.forEach(p => {
         const d = ltRaceData[p.id];
@@ -6495,7 +6722,7 @@ document.getElementById('btn-flash-start').addEventListener('click', async () =>
     const run = {
       id: `${Date.now()}_${p.id}_${Math.random().toString(36).slice(2, 6)}`,
       ts: new Date().toISOString(),
-      raceNum: ltRaceNum,
+      raceNum: ltRaceNum, s3Num: ltRaceS3 ? ltRaceNum : undefined,
       entry: p.entry, exit: p.exit,
       minHoleshot: ltCurSettings().minHoleshot, minLap: ltCurSettings().minLap,
       startLag: data.espLag || 0,
@@ -6718,6 +6945,7 @@ document.getElementById('btn-flash-start').addEventListener('click', async () =>
 
   function ltSaveTracks() {
     try { localStorage.setItem(LT_TRACKS_KEY, JSON.stringify(ltTracks)); } catch (_) {}
+    if (window.ltS3Sync) window.ltS3Sync();
   }
   function ltSaveTrackSel() {
     try { localStorage.setItem(LT_TRACK_SEL_KEY, ltTrackSel); } catch (_) {}
@@ -6775,6 +7003,7 @@ document.getElementById('btn-flash-start').addEventListener('click', async () =>
   }
 
   function ltRenderTrackBar() {
+    if (window.ltS3Sync) window.ltS3Sync();   // le track (réglages, nom) a peut-être changé
     ltSyncSettingsUI(); // le track actif a peut-être changé → ses réglages aussi
     const sel = document.getElementById('lt-track-select');
     const active = ltActiveTrack();
@@ -6868,9 +7097,9 @@ document.getElementById('btn-flash-start').addEventListener('click', async () =>
   // Chaque course terminée est enregistrée tout de suite sur le track actif :
   // une entrée = un pilote, sur un track, pour une "sortie" (= une ouverture
   // de l'app), qui regroupe ses courses. Pas de bouton "sauver" à presser.
-  function ltPersistRun(p, run) {
+  function ltPersistRun(p, run, trackOverride) {
     const act = ltActiveTrack();
-    const track = act ? act.track : null;
+    const track = trackOverride !== undefined ? trackOverride : (act ? act.track : null);
     const trackId = track ? track.id : null;
     const key = ltProfileKey(p.name);
     let entry = ltSessions.find(e => e.sessionNum === ltAppSessionNum && (e.trackId || null) === trackId && ltProfileKey(e.name) === key);
@@ -6889,7 +7118,7 @@ document.getElementById('btn-flash-start').addEventListener('click', async () =>
       };
       ltSessions.push(entry);
     }
-    entry.races.push({ id: run.id, raceNum: run.raceNum, ts: run.ts, entry: run.entry, exit: run.exit, minHoleshot: run.minHoleshot, minLap: run.minLap, startLag: run.startLag, removed: run.removed, holeshot: run.holeshot, laps: run.laps, best: run.best, span: run.span, hist: run.hist });
+    entry.races.push({ id: run.id, raceNum: run.raceNum, s3Num: run.s3Num, ts: run.ts, entry: run.entry, exit: run.exit, minHoleshot: run.minHoleshot, minLap: run.minLap, startLag: run.startLag, removed: run.removed, holeshot: run.holeshot, laps: run.laps, best: run.best, span: run.span, hist: run.hist });
     entry.best = ltMinBest(entry.races);
     ltSaveSessionsToStorage();
     if (ltSessionsPanelShown) ltRenderSessionsPanel();

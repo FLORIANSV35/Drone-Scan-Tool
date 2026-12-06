@@ -3,6 +3,7 @@
 #include "C5Link.h"
 #include "C5Parser.h"
 #include "LapEngine.h"
+#include "RaceCtl.h"
 #include "BleUart.h"
 #include "config.h"
 
@@ -34,6 +35,7 @@ static LapPass          *s_lapPassMem = nullptr;
 static uint8_t          *s_lapHistMem = nullptr;
 static uint32_t          s_lapHistCap = 0;
 static void enqueue(const char *s);       // définie plus bas
+static void (*s_passCb)(uint8_t slot, uint32_t tMs) = nullptr;
 
 // Ligne d'événement : voir C5Link.h
 static void lapOnEvent(void *, char type, uint8_t slot, uint16_t idx, const LapPass &p, uint32_t t0) {
@@ -41,7 +43,7 @@ static void lapOnEvent(void *, char type, uint8_t slot, uint16_t idx, const LapP
   switch (type) {
     case 'S': snprintf(line, sizeof(line), "L,A,START,%lu\n", (unsigned long)t0); break;
     case 'X': snprintf(line, sizeof(line), "L,A,STOP,%lu\n", (unsigned long)t0); break;
-    case 'P': snprintf(line, sizeof(line), "L,P,%u,%u,%lu\n", slot, idx, (unsigned long)p.t); break;
+    case 'P': if (s_passCb) s_passCb(slot, p.t); snprintf(line, sizeof(line), "L,P,%u,%u,%lu\n", slot, idx, (unsigned long)p.t); break;
     case 'E': snprintf(line, sizeof(line), "L,E,%u,%u,%lu,%u,%lu\n", slot, idx, (unsigned long)p.peakT, p.peakV, (unsigned long)p.end); break;
     default: return;
   }
@@ -366,12 +368,14 @@ static void lapHandleCommand(const char *c) {
       if (x < 0) x = 0;
       if (x > 255) x = 255;
       s_lap->setThresholds((uint8_t)i, (uint8_t)e, (uint8_t)x);
+      raceNoteThresholds((uint8_t)i, (uint8_t)e, (uint8_t)x);
       if (!p) break; p++;
     }
     xSemaphoreGive(s_lapMtx);
   } else if (strncmp(c, "SPAN:", 5) == 0) {
     // LAP:SPAN:<dB> : échelle du niveau relatif (100 = <dB> au-dessus du bruit), la même que celle des seuils
     xSemaphoreTake(s_lapMtx, portMAX_DELAY); s_lap->setSpanDb((float)atof(c + 5)); xSemaphoreGive(s_lapMtx);
+    raceNoteSpan((float)atof(c + 5));
   } else if (strncmp(c, "NOISE:", 6) == 0) {
     // LAP:NOISE:<v0>,...,<v7> : bruit de fond figé de chaque slot, en dixièmes de comptes (0 = suivi automatique)
     const char *p = c + 6;
@@ -379,6 +383,7 @@ static void lapHandleCommand(const char *c) {
     for (int i = 0; i < LAP_SLOTS && *p; i++) {
       long v = atol(p);
       s_lap->setFixedFloor((uint8_t)i, v > 0 ? (float)v / 10.0f : 0.0f);
+      raceNoteNoise((uint8_t)i, (int)v);
       p = strchr(p, ','); if (!p) break; p++;
     }
     xSemaphoreGive(s_lapMtx);
@@ -414,6 +419,36 @@ static void lapHandleCommand(const char *c) {
 
 bool c5LinkPilotsActive() { return s_streaming; }
 
+// ── Interface avec RaceCtl ──
+void c5LinkSetPassListener(void (*cb)(uint8_t, uint32_t)) { s_passCb = cb; }
+bool c5ApplyPilots(const uint16_t f[8]) {
+  bool changedList;
+  portENTER_CRITICAL(&s_mux);
+  changedList = memcmp(s_pilots, f, sizeof(uint16_t) * C5_SLOTS) != 0;
+  memcpy(s_pilots, f, sizeof(uint16_t) * C5_SLOTS);
+  if (changedList) s_pilotsChangedAt = millis();
+  portEXIT_CRITICAL(&s_mux);
+  if (s_lap) { xSemaphoreTake(s_lapMtx, portMAX_DELAY); for (int i = 0; i < C5_SLOTS; i++) s_lap->setSlotFreq((uint8_t)i, f[i]); xSemaphoreGive(s_lapMtx); }
+  bool any = false; for (int i = 0; i < C5_SLOTS; i++) if (f[i]) any = true;
+  if (s_dec) s_dec->reset();
+  s_streaming = any;
+  sendPilots();
+  return any;
+}
+bool c5LapAvailable() { return s_lap != nullptr; }
+bool c5LapClock(uint32_t *lastMs) {
+  if (!s_lap) return false;
+  xSemaphoreTake(s_lapMtx, portMAX_DELAY);
+  bool have = s_lap->haveClock(); if (have) *lastMs = s_lap->lastMs();
+  xSemaphoreGive(s_lapMtx);
+  return have;
+}
+void c5LapStartAt(uint32_t t0) { if (!s_lap) return; xSemaphoreTake(s_lapMtx, portMAX_DELAY); s_lap->startAt(t0); xSemaphoreGive(s_lapMtx); }
+void c5LapStop() { if (!s_lap) return; xSemaphoreTake(s_lapMtx, portMAX_DELAY); s_lap->stop(); xSemaphoreGive(s_lapMtx); }
+void c5LapSetThresholds(uint8_t slot, uint8_t e, uint8_t x) { if (!s_lap) return; xSemaphoreTake(s_lapMtx, portMAX_DELAY); s_lap->setThresholds(slot, e, x); xSemaphoreGive(s_lapMtx); }
+void c5LapSetSpan(float db) { if (!s_lap) return; xSemaphoreTake(s_lapMtx, portMAX_DELAY); s_lap->setSpanDb(db); xSemaphoreGive(s_lapMtx); }
+void c5LapSetFixedFloor(uint8_t slot, float counts) { if (!s_lap) return; xSemaphoreTake(s_lapMtx, portMAX_DELAY); s_lap->setFixedFloor(slot, counts); xSemaphoreGive(s_lapMtx); }
+
 bool c5LinkHandleCommand(const char *cmd) {
   if (strncmp(cmd, "LAP:", 4) == 0) { lapHandleCommand(cmd + 4); return true; }
   if (strncmp(cmd, "C5:", 3) != 0) return false;
@@ -429,17 +464,8 @@ bool c5LinkHandleCommand(const char *cmd) {
       if (!p) break;
       p++;
     }
-    bool changedList;
-    portENTER_CRITICAL(&s_mux);
-    changedList = memcmp(s_pilots, f, sizeof(f)) != 0;
-    memcpy(s_pilots, f, sizeof(f));
-    if (changedList) s_pilotsChangedAt = millis();
-    portEXIT_CRITICAL(&s_mux);
-    if (s_lap) { xSemaphoreTake(s_lapMtx, portMAX_DELAY); for (int i = 0; i < C5_SLOTS; i++) s_lap->setSlotFreq((uint8_t)i, f[i]); xSemaphoreGive(s_lapMtx); }
-    bool any = false; for (int i = 0; i < C5_SLOTS; i++) if (f[i]) any = true;
-    s_dec->reset();
-    s_streaming = any;
-    sendPilots();
+    bool any = c5ApplyPilots(f);
+    raceNoteFreqs(f);
     IO.printf("ACK:C5=PILOTS,%d\n", any ? 1 : 0);
   } else if (strcmp(c, "OFF") == 0) {
     portENTER_CRITICAL(&s_mux); memset(s_pilots, 0, sizeof(s_pilots)); s_pilotsChangedAt = millis(); portEXIT_CRITICAL(&s_mux);
