@@ -136,6 +136,25 @@ The web app's connection window offers three choices: **built into the timer (S3
 
 The S3 has a single Wi-Fi radio: the drone-beacon sniffer listens on channel 6 and the backpack uses channel 1. The radio moves to channel 1 while pilots are active (Laptimer tab open) or for a few seconds after a backpack command, so **beacons are not received during a Laptimer session**. `BACKPACK:STATUS?` reports the radio state, channel and MAC. Not yet checked on hardware.
 
+## Standalone race on the S3 (no phone needed)
+
+With the built-in backpack the S3 can run a whole race by itself (`RaceCore.h` = the rules, `RaceCtl.cpp` = the controller; the rules have a host test: `g++ -std=c++11 -Wall -I firmware/drone_scan_tool firmware/tests/racecore_test.cpp -o /tmp/racetest && /tmp/racetest`). The web app sends the configuration once and the S3 keeps it in flash: pilots (name, frequency, bind phrase, Entry/Exit, OSD on/off), the race settings of the active track (practice/race, laps, minimum hole-shot time, minimum lap time, track name). Then:
+
+- **Start**: the radio's DVR *Rec* switch (`BP,DVR`) or `RACE:START`. The S3 shows `<TRACK>  RACE n` on every OSD, waits a random 1–5 s, anchors the race's zero on the "GO" (OSD `GO`, optional buzzer on `PIN_BUZZER` in `config.h`) and starts the detection engine at that instant. DVR off or `RACE:STOP` ends it.
+- **Rules**: the first pass after the minimum hole-shot time is the *hole shot*; each later pass at least *minimum lap time* after the last counted one ends a lap; in Race mode the race ends when a pilot has done the number of laps (OSD, ranking). Each pass is announced on that pilot's OSD (`HOLE SHOT 2.51`, `TOUR 3  2.51`, then `RACE n  MEILLEUR x.xx`).
+- **Memory**: the raw passes of the **last 2 races** are kept in flash (`RACE:RESULTS?`), so the app can fetch them later; it recomputes everything from them.
+
+| Command (app → S3) | Meaning |
+|---|---|
+| `RACE:N:<n>` | number of pilots |
+| `RACE:PILOT:<slot>\|<MHz>\|<entry>\|<exit>\|<osd 0/1>\|<name>\|<bind phrase>` | one pilot |
+| `RACE:SET:<0 practice/1 race>\|<laps>\|<min hole shot ms>\|<min lap ms>\|<track>` | race settings |
+| `RACE:AUTO:<0/1>` | 1 = the S3 starts/stops on the DVR switch by itself |
+| `RACE:TIME:<unix s>` | clock, to date the stored races |
+| `RACE:START` / `RACE:STOP` / `RACE:STATE?` / `RACE:CFG?` / `RACE:RESULTS?` | control and read-back |
+
+Events (S3 → app): `RC,T,<state>,<race n>,<auto>,<pilots>`, `RC,A,STAGING|START|STOP|ERR,…`, `RC,H`/`RC,L` (hole shot / lap), `RC,F` (winner), and for the stored races `RC,R` / `RC,P` / `RC,Q` / `RC,REND`. In the app: *Réglages → Timer autonome* ("Le S3 mène la course"); the app then only mirrors the race (passes still come as `L,P,…`), speaks, records, and imports the races it missed.
+
 ## Timer Backpack firmware (ESP32-C3)
 
 `firmware/backpack_c3/` is a **Timer Backpack** for an ESP32-C3 board: a bridge between the pilots' VRx backpacks (goggles) and either the Laptimer web app (Bluetooth) or RotorHazard (USB serial, MSP). It:
