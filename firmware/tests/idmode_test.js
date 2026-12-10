@@ -3,7 +3,7 @@ const fs = require('fs'), path = require('path');
 const html = fs.readFileSync(path.join(__dirname, '../../web/index.html'), 'utf8');
 const m = html.match(/\/\/ ID-BEGIN[^\n]*\n([\s\S]*?)\/\/ ID-END/);
 if (!m) throw new Error('bloc ID introuvable');
-const { idParse, idRegions, idNext, idStore } = new Function(m[1] + '; return { idParse, idRegions, idNext, idStore };')();
+const { idParse, idRegions, idNext, idStore, idVisible } = new Function(m[1] + '; return { idParse, idRegions, idNext, idStore, idVisible };')();
 let fails = 0;
 const check = (what, ok) => { if (!ok) fails++; console.log((ok ? 'ok    ' : 'ECHEC ') + what); };
 
@@ -25,6 +25,10 @@ check('deux signaux au-dessus du seuil', g.length === 2);
 check('signal étroit : mesuré sur sa pointe', Math.abs(g[0].center - 5695) <= 1);
 check('signal large : mesuré au milieu', Math.abs(g[1].center - 5770) <= 3);
 check('seuil au-dessus de tout → rien', idRegions(pts, 900).length === 0);
+
+const labels = [{ freq: 5695, kind: 'ANALOG' }, { freq: 5770, kind: 'DJI' }];
+check('signal passé sous le seuil → étiquette effacée', idVisible(labels, [g[1]]).map(x => x.kind).join() === 'DJI');
+check('seuil au-dessus de tout → plus aucune étiquette', idVisible(labels, idRegions(pts, 900)).length === 0);
 
 let n = idNext(g, [], 1000);
 check('le plus fort d’abord', n && n.region === g[0]);

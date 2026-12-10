@@ -3745,6 +3745,7 @@ function drawGrid(plotW, plotH, baseY) {
 const ID_FMIN = 5180, ID_FMAX = 5917;           // limites du récepteur C5
 const ID_MERGE_MHZ = 15;                        // deux bosses plus proches : même émetteur
 const ID_RECHECK_MS = 20000, ID_RETRY_MS = 5000; // auto : revérifier un signal reconnu / retenter un signal pas reconnu
+const ID_HOLD_MS = 2000;                        // auto : un signal en salves ne passe « sous le seuil » qu'après ce délai
 const ID_KINDS = { ANALOG: 'Analogique', HDZERO: 'HDZero', DJI: 'DJI', NONE: 'Rien', OTHER: 'Autre', TOO_STRONG: 'Trop fort' };
 const ID_ERRORS = {
   BUSY: 'Identification impossible pendant le chrono',
@@ -3780,6 +3781,8 @@ function idRegions(pts, thr) {
 }
 
 const idNear = (region, freq) => freq >= region.lo - 8 && freq <= region.hi + 8;
+// En auto, seules restent les étiquettes d'un signal encore au-dessus du seuil.
+const idVisible = (results, regions) => results.filter(x => regions.some(g => idNear(g, x.freq)));
 
 // Prochain signal à identifier : d'abord ceux jamais mesurés (le plus fort en tête), puis les plus anciens.
 function idNext(regions, results, now) {
@@ -3802,8 +3805,8 @@ function idStore(results, reply, region, now) {
   const old = results.find(x => idNear(span, x.freq));
   const rest = results.filter(x => !idNear(span, x.freq));
   if (region && old && idDecisive(old.kind) && !idDecisive(reply.kind) && old.misses < 2)
-    return [...rest, { ...old, at: now, seen: now, misses: old.misses + 1 }];
-  return [...rest, { ...reply, at: now, seen: now, misses: 0 }];
+    return [...rest, { ...old, at: now, misses: old.misses + 1 }];
+  return [...rest, { ...reply, at: now, misses: 0 }];
 }
 // ID-END
 
@@ -3858,6 +3861,11 @@ function idScannerVisible() {
     && document.getElementById('scanview-spectre').classList.contains('active');
 }
 
+// Les signaux actuellement au-dessus du seuil (maximum des deux dernières secondes).
+function idLiveRegions() {
+  return idRegions(data.map(d => ({ freq: d.freq, v: Math.max(d.cur, idHold.get(d.freq)?.v ?? 0) })), idThr);
+}
+
 function idTick() {
   const now = performance.now();
   if (idPending && now - idPending.at > 4000) {
@@ -3868,13 +3876,12 @@ function idTick() {
   if (idMode !== 'auto') return;
   for (const d of data) {
     const h = idHold.get(d.freq);
-    if (!h || d.cur >= h.v || now - h.at > 4000) idHold.set(d.freq, { v: d.cur, at: now });
+    if (!h || d.cur >= h.v || now - h.at > ID_HOLD_MS) idHold.set(d.freq, { v: d.cur, at: now });
   }
   if (idThr === null) idThr = idDefaultThr();
   if (idThr === null || idDragging) return;
-  const regions = idRegions(data.map(d => ({ freq: d.freq, v: idHold.get(d.freq).v })), idThr);
-  for (const x of idResults) if (regions.some(g => idNear(g, x.freq))) x.seen = now;
-  idResults = idResults.filter(x => now - x.seen < 6000);   // signal disparu : son étiquette aussi
+  const regions = idLiveRegions();
+  idResults = idVisible(idResults, regions);   // passé sous le seuil : l'étiquette est effacée
   if (!writer || idPending || now < idQuietUntil || !idScannerVisible()) return;
   const next = idNext(regions, idResults, now);
   if (next) idAsk(next.freq, next.region);
@@ -3949,9 +3956,13 @@ function idDraw(plotH, baseY) {
     ctx.beginPath(); ctx.moveTo(x, PAD.top); ctx.lineTo(x, baseY); ctx.stroke();
     ctx.setLineDash([]);
   }
-  const tags = idResults.filter(r => !idPending || r.freq !== idPending.freq)
+  // En auto, filtré ici aussi : les étiquettes disparaissent pendant qu'on remonte le seuil.
+  const live = idMode === 'auto' && idThr !== null ? idLiveRegions() : null;
+  const shown = live ? idVisible(idResults, live) : idResults;
+  const tags = shown.filter(r => !idPending || r.freq !== idPending.freq)
     .map(r => ({ freq: r.freq, text: ID_KINDS[r.kind], color: ID_COLORS[r.kind] }));
-  if (idPending) tags.push({ freq: idPending.freq, text: '…', color: ID_COLORS.WAIT });
+  if (idPending && (!live || live.some(g => idNear(g, idPending.freq))))
+    tags.push({ freq: idPending.freq, text: '…', color: ID_COLORS.WAIT });
   tags.sort((a, b) => a.freq - b.freq);
   let lastRight = -Infinity, raised = false;
   ctx.textAlign = 'center';

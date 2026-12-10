@@ -18,7 +18,7 @@ In the app, Scanner tab, **🔍 Type**:
 
 - **Manuel** (default): tap a signal on the graph, then **Identifier**.
 - **Auto**: tap or drag on the graph to set a threshold; every signal above it is identified in turn and re-checked
-  every 20 s.
+  every 20 s. A label is erased when its signal drops below the threshold.
 
 Underneath:
 
