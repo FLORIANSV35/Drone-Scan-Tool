@@ -1,0 +1,10 @@
+firmware.bin : programme du récepteur ESP32-C5 (Waveshare ESP32-C5-Zero).
+
+It is FPVGate C5MK 1.2.6, Copyright (c) 2026 Louis Hitchcock
+(https://github.com/LouisHitchcock/FPVGateC5MK), modified by the Drone Scan
+Tool project (signal identification and pictures). The changes:
+https://github.com/FLORIANSV35/Drone-Scan-Tool/tree/main/firmware/c5mk_ident
+
+Licence: Creative Commons Attribution-NonCommercial-ShareAlike 4.0
+International (CC BY-NC-SA 4.0), https://creativecommons.org/licenses/by-nc-sa/4.0/
+Non-commercial use only.

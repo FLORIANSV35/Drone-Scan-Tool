@@ -80,6 +80,13 @@ void c5LapSetThresholds(uint8_t slot, uint8_t entry, uint8_t exit);
 void c5LapSetSpan(float db);
 void c5LapSetFixedFloor(uint8_t slot, float counts);   // 0 = suivi automatique
 
+// Pour la mise à jour du C5 (C5Update.h) : rien d'autre ne l'utilise ; sa version et sa carte.
+bool c5LinkIdle();
+bool c5Identity(char *version, size_t versionSize, char *board, size_t boardSize);
+
+// Localisation : mesurer cette seule fréquence (0 = reprendre le balayage), voir Slaves.h.
+void c5LocSet(uint16_t mhz);
+
 // Plage / pas du balayage (RANGE: et STEP: de l'appli), et liste de focus
 // (n = 0 : pas de focus, on balaie la plage).
 void c5SweepConfigure(uint16_t rangeMin, uint16_t rangeMax, uint8_t step);

@@ -88,7 +88,9 @@
   }
   .conn-row { display: flex; align-items: center; gap: 10px; }
   #conn-panel #btn-connect, #conn-panel .hdr-btn { width: 100%; justify-content: center; box-sizing: border-box; }
-  #conn-panel #bp-link-status { white-space: normal; }
+  #conn-panel .conn-row .hdr-btn { flex: 1; width: auto; }
+  #conn-panel #bp-link-status, #conn-panel #c5fw-status, #conn-panel #ble-phy-status { white-space: normal; }
+  #conn-panel #bp-link-status:empty, #conn-panel #c5fw-status:empty, #conn-panel #ble-phy-status:empty { display: none; }
   #conn-panel #sel-bp-mode,
   #conn-panel #sel-ble-phy {
     height: 34px; padding: 0 8px; border: 1px solid var(--bd1); border-radius: var(--r);
@@ -401,6 +403,20 @@
   #id-pic { border-color: var(--acc); color: var(--acc); }
   #id-pic[hidden], #pic-view[hidden] { display: none; }
   /* Photo d'un signal analogique, par-dessus le scanner */
+  #id-loc { border-color: var(--acc); color: var(--acc); }
+  #id-loc[hidden], #loc-view[hidden] { display: none; }
+  /* Localisation d'un émetteur avec les trois scanners, par-dessus le scanner */
+  #loc-view { position: fixed; inset: 0; z-index: 1000; display: flex; flex-direction: column; background: var(--sf); }
+  #loc-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 12px; }
+  #loc-title { font-size: 14px; font-weight: 700; }
+  #loc-map { flex: 1; min-height: 0; }
+  #loc-panel { display: flex; flex-direction: column; gap: 6px; padding: 8px 12px calc(8px + env(safe-area-inset-bottom)); }
+  .loc-node { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+  .loc-info { flex: 1; color: var(--tx2); }
+  .loc-pin { display: flex; align-items: center; justify-content: center; width: 26px; height: 26px; border-radius: 50%; border: 2px solid #fff; background: #1d4ed8; color: #fff; font: 700 12px sans-serif; box-shadow: 0 1px 4px rgba(0,0,0,.5); }
+  .loc-pin.main { background: #15803d; }
+  #loc-foot { display: flex; align-items: center; gap: 8px; }
+  #loc-status { flex: 1; font-size: 13px; font-weight: 600; min-height: 18px; }
   #pic-view { position: fixed; inset: 0; z-index: 1000; display: flex; align-items: center; justify-content: center; padding: 12px; background: rgba(0,0,0,.75); }
   #pic-card { display: flex; flex-direction: column; gap: 8px; width: min(720px, 100%, calc((100vh - 130px) * 4 / 3)); }
   #pic-title { color: #fff; font-size: 14px; font-weight: 700; }
@@ -444,21 +460,6 @@
     background: var(--bd1); color: var(--tx1); border-radius: 8px; padding: 0 4px; margin-left: 2px;
   }
   .sbn-btn.active .sbn-label #drone-count { background: var(--acc); color: #fff; }
-
-  /* Vue Outils : grille de cartes */
-  .sc-card-grid {
-    flex: 1; overflow-y: auto; padding: 16px; display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(130px, 1fr)); gap: 12px; align-content: start;
-  }
-  .sc-card {
-    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px;
-    height: 92px; border-radius: var(--r2); border: 1px solid var(--bd1);
-    background: var(--sf); color: var(--tx2); font-size: 12px; font-weight: 600;
-    cursor: pointer; text-align: center; padding: 10px;
-  }
-  .sc-card:hover { border-color: var(--acc); background: #f8fafc; }
-  .sc-card-icon { font-size: 24px; }
-  .sc-card.on { border-color: #f59e0b; background: #fefce8; color: #78350f; }
 
   /* ─── Main area ─────────────────────────────────────────── */
   #main-area { display: flex; flex: 1; overflow: hidden; }
@@ -1198,7 +1199,7 @@
   }
   #flash-pct { font-size: 11px; color: var(--tx3); min-width: 32px; text-align: right; }
   #flash-overlay {
-    position: fixed; inset: 0; z-index: 1000;
+    position: fixed; inset: 0; z-index: 1300;
     background: rgba(15,23,42,.45);
     backdrop-filter: blur(4px);
     display: flex; align-items: center; justify-content: center;
@@ -1253,7 +1254,7 @@
 
   /* ─── Backpack overlay ──────────────────────────────────── */
   #backpack-overlay {
-    position: fixed; inset: 0; z-index: 1000;
+    position: fixed; inset: 0; z-index: 1300;
     background: rgba(15,23,42,.45);
     backdrop-filter: blur(4px);
     display: flex; align-items: center; justify-content: center;
@@ -1312,6 +1313,21 @@
   </div>
 </div>
 
+<div id="loc-view" role="dialog" aria-modal="true" aria-labelledby="loc-title" hidden>
+  <div id="loc-head">
+    <span id="loc-title"></span>
+    <button type="button" id="loc-close" class="btn-toggle">Fermer</button>
+  </div>
+  <div id="loc-map"></div>
+  <div id="loc-panel">
+    <div id="loc-nodes"></div>
+    <div id="loc-foot">
+      <div id="loc-status" aria-live="polite"></div>
+      <button type="button" id="loc-cal" class="btn-toggle" title="Les trois scanners côte à côte : compense les différences entre récepteurs et antennes">⚖ Calibrer</button>
+    </div>
+  </div>
+</div>
+
 <!-- ═══ HEADER (bande fine, repliée par défaut) ═══════════ -->
 <div id="header">
   <div id="title">RX5808<span>SPECTRUM · 5.8 GHz &nbsp;·&nbsp; V3 ESP32-S3</span></div>
@@ -1345,6 +1361,15 @@
     </div>
     <button id="btn-connect">◉ CONNECTER</button>
     <button id="btn-connect-ble" class="hdr-btn" title="Connexion sans fil (Bluetooth) — surtout utile sur Android/APK, où Web Serial n'existe pas. Scan et balises du timer (ESP32-S3).">⚡ BLUETOOTH</button>
+    <div class="conn-row">
+      <span class="hdr-label">Mode Bluetooth</span>
+      <select id="sel-ble-phy" title="Normal = BLE 1M. Rapide = 2M (plus de débit, moins de portée). Long Range = PHY Coded (portée maxi, débit plus faible) : négocié avec le téléphone après la connexion, s'il le supporte. Le mode réellement obtenu s'affiche en dessous.">
+        <option value="1M">Normal</option>
+        <option value="2M">Rapide (2M)</option>
+        <option value="CODED">Long Range</option>
+      </select>
+    </div>
+    <span id="ble-phy-status" class="hdr-label"></span>
 
     <div class="conn-label">Backpack (OSD, DVR, canaux)</div>
     <div class="conn-row">
@@ -1356,15 +1381,17 @@
     </div>
     <button id="btn-connect-bp" class="hdr-btn" title="Second lien Bluetooth, vers le backpack dédié (ESP32-C3 « DST-Backpack ») : l'OSD du Laptimer, le switch DVR-REC et les commandes de phrase/binding passent par lui.">⚡ BACKPACK BT</button>
     <span id="bp-link-status" class="hdr-label"></span>
+    <button type="button" id="btn-backpack-open" class="hdr-btn" title="Phrase de liaison et mode binding du backpack.">📡 Réglages du backpack</button>
 
-    <div class="conn-label">Mode Bluetooth (portée / débit)</div>
+    <div class="conn-label">Mises à jour</div>
+    <button type="button" id="btn-c5fw" class="hdr-btn" title="Envoie le dernier programme au récepteur C5, à travers le timer. Environ 2 minutes.">⬆ Mettre à jour le C5</button>
+    <span id="c5fw-status" class="hdr-label" aria-live="polite"></span>
+    <button type="button" id="btn-flash-open" class="hdr-btn" title="Envoie un fichier .bin au timer ESP32-S3 par câble USB (Chrome sur ordinateur).">⬆ Mettre à jour le S3 (câble USB)</button>
+
+    <div class="conn-label">Affichage et son</div>
     <div class="conn-row">
-      <select id="sel-ble-phy" title="Normal = BLE 1M. Rapide = 2M (plus de débit, moins de portée). Long Range = PHY Coded (portée maxi, débit plus faible) : négocié avec le téléphone après la connexion, s'il le supporte. Le mode réellement obtenu s'affiche à côté.">
-        <option value="1M">Normal</option>
-        <option value="2M">Rapide (2M)</option>
-        <option value="CODED">Long Range</option>
-      </select>
-      <span id="ble-phy-status" class="hdr-label"></span>
+      <button type="button" id="btn-buzzer-web" class="hdr-btn">🔊 Bip web</button>
+      <button type="button" id="btn-day" class="hdr-btn on">☀ Mode jour</button>
     </div>
 
     <a id="btn-download-apk" class="hdr-btn" href="DroneScanTool.apk" download="DroneScanTool.apk" title="Télécharger l'app Android (APK) — installation manuelle, autoriser « sources inconnues » lors de l'installation.">⬇ APK</a>
@@ -1408,6 +1435,7 @@
       </div>
       <button type="button" id="id-run" class="btn-toggle" hidden>Identifier</button>
       <button type="button" id="id-pic" class="btn-toggle" title="Photo de la vidéo à cette fréquence (analogique seulement)" hidden>📷 Get picture</button>
+      <button type="button" id="id-loc" class="btn-toggle" title="Où est l’émetteur ? Avec les deux scanners secondaires" hidden>📍 Localiser</button>
       <!-- Menu déroulant Filtres (bandes + analyse) -->
       <div id="sc-filters-dd">
         <button id="dd-analyse-trigger" class="btn-toggle" aria-expanded="false">⚗ Filtres ▾</button>
@@ -1494,17 +1522,6 @@
     </div>
   </div>
 
-  <!-- ═══ VUE OUTILS ══════════════════════════════════════ -->
-  <div id="scanview-outils" class="scan-view">
-    <div class="sc-card-grid">
-      <button id="btn-diag" class="sc-card"><span class="sc-card-icon">⚙</span><span>Diagnostic RSSI</span></button>
-      <button id="btn-flash-open" class="sc-card"><span class="sc-card-icon">⬆</span><span>Mettre à jour firmware</span></button>
-      <button id="btn-backpack-open" class="sc-card"><span class="sc-card-icon">📡</span><span>Backpack (C3)</span></button>
-      <button id="btn-buzzer-web" class="sc-card"><span class="sc-card-icon">🔊</span><span>Bip web</span></button>
-      <button id="btn-day" class="sc-card on"><span class="sc-card-icon">☀</span><span>Mode Jour (canvas)</span></button>
-    </div>
-  </div>
-
 </div><!-- /#scan-views -->
 
 <!-- ═══ NAVIGATION BASSE (mobile/APK) ══════════════════════ -->
@@ -1512,7 +1529,6 @@
   <button class="sbn-btn active" data-view="spectre"><span class="sbn-icon">📡</span><span class="sbn-label">Spectre</span></button>
   <button class="sbn-btn" data-view="balises"><span class="sbn-icon">🛸</span><span class="sbn-label">Balises <span id="drone-count">0</span></span></button>
   <button class="sbn-btn" data-view="captures"><span class="sbn-icon">💾</span><span class="sbn-label">Captures</span></button>
-  <button class="sbn-btn" data-view="outils"><span class="sbn-icon">⚙</span><span class="sbn-label">Outils</span></button>
 </div>
 
 </div><!-- /#tab-scanner -->
@@ -2419,12 +2435,14 @@ async function startReading() {
             document.getElementById('ble-phy-status').textContent =
               '→ ' + label + (mismatch ? ' (≠ demandé : ce téléphone/ordi impose ce mode)' : '');
           }
-        } else if (line.startsWith('DIAG:')) {
-          handleDiag(line.slice(5));
         } else if (line.startsWith('ID,')) {
           idOnLine(line);   // type de signal identifié par le C5
         } else if (line.startsWith('PIC,')) {
           picOnLine(line);  // photo d'un signal analogique, rangée par rangée
+        } else if (line.startsWith('FW,')) {
+          fwOnLine(line);   // mise à jour du programme du C5
+        } else if (line.startsWith('LOC,') || line === 'SL' || line.startsWith('SL,')) {
+          locOnLine(line);  // localisation : niveaux des trois scanners, slaves connectés
         } else if (line.startsWith('R,')) {
           // Signal des pilotes mesuré par le C5 (voir ltOnC5Window dans le Laptimer)
           if (typeof window.ltOnC5Window === 'function') window.ltOnC5Window(line);
@@ -2455,10 +2473,6 @@ async function sendStep(step) {
 
 async function sendScale(mn, mx) {
   if (writer) { try { await writer.write(`SCALE:${mn},${mx}\n`); } catch(_) {} }
-}
-
-async function sendDiag() {
-  if (writer) { try { await writer.write('DIAG\n'); } catch(_) {} }
 }
 
 // ════════════════════════════════════════════════════════════
@@ -2563,7 +2577,7 @@ window.addEventListener('load', () => {
   if (btn) switchTopTab('laptimer', btn);
 });
 
-// Navigation basse du Scanner (Spectre/Balises/Captures/Outils) — changer de
+// Navigation basse du Scanner (Spectre/Balises/Captures) — changer de
 // vue ne touche à rien côté connexion/scan, c'est juste ce qui est affiché.
 document.querySelectorAll('#scan-bottomnav .sbn-btn').forEach(btn => {
   btn.addEventListener('click', () => {
@@ -2997,24 +3011,6 @@ function handleBoot(payload) {
 
 function showDiag(txt) { /* supprimé */ }
 
-function handleDiag(payload) {
-  // payload : "5658=45,5695=48,5732=210,..."
-  const pairs = payload.split(',');
-  let out = 'DIAG → ';
-  let maxVal = 0, maxFreq = 0;
-  for (const p of pairs) {
-    const [f, v] = p.split('=');
-    const val = parseInt(v);
-    out += f + ':' + v + '  ';
-    if (val > maxVal) { maxVal = val; maxFreq = parseInt(f); }
-  }
-  out += `| MAX=${maxVal} @ ${maxFreq}MHz`;
-  if (maxVal < 20) out += ' ⚠ Valeurs très basses — vérifie câblage RSSI (A0)';
-  else if (maxVal < 60) out += ' ✓ Module répond (pas de signal fort à proximité)';
-  else out += ' ✓ Signal détecté !';
-  showDiag(out);
-}
-
 // ════════════════════════════════════════════════════════
 //  CONTRÔLES
 // ════════════════════════════════════════════════════════
@@ -3249,11 +3245,6 @@ document.getElementById('btn-scale').addEventListener('click', () => {
     sendScale(mn, mx);
     showDiag(`Scale fixé à ${mn} – ${mx} · sauvegardé sur l'Arduino`);
   }
-});
-
-document.getElementById('btn-diag').addEventListener('click', () => {
-  sendDiag();
-  setStatus('connected', 'Diagnostic en cours…');
 });
 
 document.getElementById('btn-day').addEventListener('click', () => {
@@ -3842,6 +3833,8 @@ let idSel = null;                  // fréquence pointée (manuel)
 let idResults = [];                // réponses affichées sur le graphe
 let idPending = null;              // demande en cours : {freq, region, at}
 let picPending = null;             // photo en cours : {freq, at, w, h, rows}
+let loc = null;                    // fenêtre de localisation ouverte (voir locOpen)
+let fw = null;                     // mise à jour du C5 en cours (voir fwUpdate)
 let idQuietUntil = 0;              // auto : pause entre deux demandes, pour que le balayage avance
 let idMsg = '', idMsgUntil = 0;
 let idDragging = false;
@@ -3859,6 +3852,9 @@ function idUpdateButton() {
   const p = document.getElementById('id-pic');
   p.hidden = b.hidden;
   p.disabled = b.disabled;
+  const l = document.getElementById('id-loc');
+  l.hidden = b.hidden;
+  l.disabled = b.disabled;
 }
 
 function idAsk(freq, region) {
@@ -3913,7 +3909,7 @@ function idTick() {
   if (idThr === null || idDragging) return;
   const regions = idLiveRegions();
   idResults = idVisible(idResults, regions);   // passé sous le seuil : l'étiquette est effacée
-  if (!writer || idPending || picPending || now < idQuietUntil || !idScannerVisible()) return;
+  if (!writer || idPending || picPending || loc || fw || now < idQuietUntil || !idScannerVisible()) return;
   const next = idNext(regions, idResults, now);
   if (next) idAsk(next.freq, next.region);
 }
@@ -4065,6 +4061,412 @@ document.getElementById('pic-close').addEventListener('click', () => {
   picPending = null;
   idUpdateButton();
 });
+
+// ── Localisation d'un émetteur ──────────────────────────────────────
+// Le S3 et ses deux scanners secondaires mesurent la même fréquence. Les niveaux ne
+// donnent pas de direction : on en déduit une ZONE probable (le signal faiblit avec
+// la distance), pas un point.
+// LOC-BEGIN (logique sans écran, testée par firmware/tests/loc_test.js)
+const LOC_N = 2.2;      // décroissance du signal avec la distance (2 = en champ libre)
+const LOC_SIGMA = 4;    // incertitude d'une mesure, en dB (antennes, réflexions)
+const LOC_GRID = 80;    // cases par côté
+// Niveau attendu à 1 m d'un émetteur vidéo (25 à 200 mW), dans l'unité des mesures (niveau
+// du C5 / 16, soit environ dBm + 102). Très approximatif, mais ça départage « tout près
+// et faible » de « très loin et énorme », que les écarts entre scanners confondent.
+const LOC_POWER = 70, LOC_POWER_SIGMA = 8;
+
+// « LOC,<MHz>,<qui>,<niveau> » · « LOC,<MHz>,BUSY » · « SL,<id>:<C5 ok>:<dBm>,… »
+function locParse(line) {
+  const f = line.trim().split(',');
+  if (f[0] === 'SL') {
+    const slaves = f.slice(1).map(x => x.split(':')).filter(x => /^[0-9A-F?]{4}$/i.test(x[0]))
+      .map(([id, c5, rssi]) => ({ id, c5: c5 === '1', rssi: +rssi }));
+    return { type: 'slaves', slaves };
+  }
+  if (f[0] !== 'LOC') return null;
+  const freq = +f[1];
+  if (!freq) return null;
+  if (f.length === 4) {
+    const level = Number(f[3]);
+    // Environ 16 points du C5 par dB.
+    return Number.isFinite(level) ? { type: 'level', freq, id: f[2], db: level / 16 } : null;
+  }
+  return { type: 'error', freq, error: f[2] };
+}
+
+// nodes : [{lat, lon, db}], au moins 3. Pour chaque case d'une grille autour des
+// scanners : à quel point un émetteur placé là expliquerait les niveaux mesurés, avec
+// la puissance qui colle le mieux, et à quel point cette puissance est vraisemblable.
+function locEstimate(nodes) {
+  const lat0 = nodes.reduce((a, n) => a + n.lat, 0) / nodes.length;
+  const lon0 = nodes.reduce((a, n) => a + n.lon, 0) / nodes.length;
+  const my = 111320, mx = my * Math.cos(lat0 * Math.PI / 180);
+  const pts = nodes.map(n => ({ x: (n.lon - lon0) * mx, y: (n.lat - lat0) * my, db: n.db }));
+  const half = Math.max(150, 3 * Math.max(...pts.map(p => Math.hypot(p.x, p.y))));
+  const cell = 2 * half / LOC_GRID;
+  const weight = new Float64Array(LOC_GRID * LOC_GRID);
+  let total = 0;
+  for (let j = 0; j < LOC_GRID; j++) {        // j = 0 au nord, comme une image
+    const y = half - (j + 0.5) * cell;
+    for (let i = 0; i < LOC_GRID; i++) {
+      const x = -half + (i + 0.5) * cell;
+      let sum = 0, sq = 0;
+      for (const p of pts) {
+        const power = p.db + 10 * LOC_N * Math.log10(Math.max(3, Math.hypot(x - p.x, y - p.y)));
+        sum += power; sq += power * power;
+      }
+      const misfit = sq - sum * sum / pts.length;
+      const odd = (sum / pts.length - LOC_POWER) / LOC_POWER_SIGMA;
+      total += weight[j * LOC_GRID + i] = Math.exp(-misfit / (2 * LOC_SIGMA * LOC_SIGMA) - odd * odd / 2);
+    }
+  }
+  // Les cases les plus probables : la moitié des chances (zone 2), puis 80 % (zone 1).
+  const order = Array.from(weight.keys()).sort((a, b) => weight[b] - weight[a]);
+  const zone = new Uint8Array(weight.length);
+  let acc = 0, core = 0;
+  for (const k of order) {
+    if (acc >= 0.8 * total) break;
+    zone[k] = acc < 0.5 * total ? 2 : 1;
+    if (zone[k] === 2) core++;
+    acc += weight[k];
+  }
+  // Le meilleur point au bord de la carte : l'émetteur est sans doute encore plus loin.
+  const edge = Math.min(order[0] % LOC_GRID, Math.floor(order[0] / LOC_GRID),
+                        LOC_GRID - 1 - order[0] % LOC_GRID, LOC_GRID - 1 - Math.floor(order[0] / LOC_GRID));
+  const at = k => ({
+    lat: lat0 + (half - (Math.floor(k / LOC_GRID) + 0.5) * cell) / my,
+    lon: lon0 + (-half + (k % LOC_GRID + 0.5) * cell) / mx,
+  });
+  return {
+    zone, grid: LOC_GRID,
+    bounds: [[lat0 - half / my, lon0 - half / mx], [lat0 + half / my, lon0 + half / mx]],
+    best: at(order[0]),
+    width: 2 * Math.sqrt(core * cell * cell / Math.PI),   // diamètre d'un rond de même surface que la zone 2
+    open: edge < LOC_GRID / 8,                             // émetteur loin des scanners
+  };
+}
+// LOC-END
+
+const LOC_KEY = 'dst_loc';        // positions placées à la main et calibrage, gardés sur le téléphone
+const locSaved = (() => { try { return JSON.parse(localStorage.getItem(LOC_KEY)) || {}; } catch (_) { return {}; } })();
+locSaved.pos = locSaved.pos || {};
+locSaved.cal = locSaved.cal || {};
+let locMap = null, locOverlay = null;
+const locMarkers = new Map();     // id → marqueur Leaflet
+const locRows = new Map();        // id → ligne sous la carte
+
+function locSave() { try { localStorage.setItem(LOC_KEY, JSON.stringify(locSaved)); } catch (_) {} }
+function locName(id) { return id === '0' ? 'Principal' : 'Slave ' + id; }
+function locIds() { return ['0', ...loc.slaves.map(x => x.id)]; }
+// Le principal est au GPS du téléphone, sauf s'il a été placé à la main.
+function locPos(id) { return locSaved.pos[id] || (id === '0' ? loc.gps : null); }
+function locLevel(id) {
+  const l = loc.levels[id];
+  return l && performance.now() - l.at < 2500 ? l.db - (locSaved.cal[id] || 0) : null;
+}
+
+function locOpen(freq) {
+  if (!writer) { idSay('Connecte d’abord le timer'); return; }
+  loc = { freq, levels: {}, slaves: [], slAt: 0, busyAt: -1e9, at: performance.now(), ticks: 0,
+          placing: null, gps: null, watch: null, cal: null, centered: false, note: '' };
+  document.getElementById('loc-title').textContent = `📍 Localiser · ${freq} MHz`;
+  document.getElementById('loc-view').hidden = false;
+  if (!locMap) {
+    locMap = L.map('loc-map', { attributionControl: false }).setView([46.6, 2.4], 5);
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19 }).addTo(locMap);
+    locMap.on('click', e => {
+      if (!loc || !loc.placing) return;
+      locSaved.pos[loc.placing] = { lat: e.latlng.lat, lon: e.latlng.lng };
+      loc.placing = null;
+      locSave();
+      locRender();
+    });
+  }
+  setTimeout(() => locMap.invalidateSize(), 50);
+  if (navigator.geolocation) {
+    loc.watch = navigator.geolocation.watchPosition(p => {
+      if (!loc) return;
+      loc.gps = { lat: p.coords.latitude, lon: p.coords.longitude };
+      locRender();
+    }, () => {}, { enableHighAccuracy: true, maximumAge: 5000 });
+  }
+  writer.write(`LOC:${freq}\n`).catch(() => {});
+  loc.timer = setInterval(locTick, 1000);
+  locRender();
+}
+
+function locClose() {
+  if (!loc) return;
+  clearInterval(loc.timer);
+  if (loc.watch !== null) navigator.geolocation.clearWatch(loc.watch);
+  loc = null;
+  writer?.write('LOC:OFF\n').catch(() => {});
+  document.getElementById('loc-view').hidden = true;
+  if (locOverlay) { locOverlay.remove(); locOverlay = null; }
+  idQuietUntil = performance.now() + 1200;
+}
+
+function locTick() {
+  if (++loc.ticks % 3 === 0) writer?.write(`LOC:${loc.freq}\n`).catch(() => {});   // le S3 s'arrête sans nouvelles
+  if (loc.cal && performance.now() >= loc.cal.until) locCalEnd();
+  locRender();
+}
+
+function locOnLine(line) {
+  const r = locParse(line);
+  if (!loc || !r) return;
+  const now = performance.now();
+  if (r.type === 'slaves') { loc.slaves = r.slaves; loc.slAt = now; return; }
+  if (r.freq !== loc.freq) return;
+  if (r.type === 'error') { if (r.error === 'BUSY') loc.busyAt = now; return; }
+  const old = loc.levels[r.id];
+  // Lissé sur une seconde environ (4 mesures par seconde).
+  loc.levels[r.id] = { db: old && now - old.at < 2500 ? old.db + 0.3 * (r.db - old.db) : r.db, at: now };
+  if (loc.cal) (loc.cal.samples[r.id] = loc.cal.samples[r.id] || []).push(r.db);
+}
+
+function locRow(id) {
+  let row = locRows.get(id);
+  if (row) return row;
+  row = document.createElement('div');
+  row.className = 'loc-node';
+  row.innerHTML = '<b></b><span class="loc-info"></span><button type="button" class="btn-toggle"></button>';
+  row.lastChild.addEventListener('click', () => {
+    if (!loc) return;
+    if (id === '0' && locSaved.pos['0']) { delete locSaved.pos['0']; locSave(); }   // retour au GPS
+    else loc.placing = loc.placing === id ? null : id;
+    locRender();
+  });
+  document.getElementById('loc-nodes').appendChild(row);
+  locRows.set(id, row);
+  return row;
+}
+
+function locMarker(id, label) {
+  const pos = locPos(id);
+  let m = locMarkers.get(id);
+  if (!pos || label === null) { if (m) { m.remove(); locMarkers.delete(id); } return; }
+  if (!m) {
+    m = L.marker([pos.lat, pos.lon], {
+      draggable: true,
+      icon: L.divIcon({ className: '', iconSize: [26, 26], iconAnchor: [13, 13], html: `<div class="loc-pin${id === '0' ? ' main' : ''}">${label}</div>` }),
+    }).addTo(locMap);
+    m.on('dragend', () => {
+      const p = m.getLatLng();
+      locSaved.pos[id] = { lat: p.lat, lon: p.lng };
+      locSave();
+      if (loc) locRender();
+    });
+    locMarkers.set(id, m);
+  }
+  m.setLatLng([pos.lat, pos.lon]);
+}
+
+function locRender() {
+  const now = performance.now();
+  const ids = locIds();
+  for (const [id, row] of locRows) if (!ids.includes(id)) { row.remove(); locRows.delete(id); }
+  for (const id of locMarkers.keys()) if (!ids.includes(id)) locMarker(id, null);
+  ids.forEach((id, i) => {
+    const row = locRow(id), slave = loc.slaves.find(x => x.id === id), db = locLevel(id);
+    const info = [];
+    if (slave && !slave.c5) info.push('son C5 ne répond pas');
+    else info.push(db === null ? 'pas de mesure' : `signal ${db.toFixed(0)} dB`);
+    if (slave && slave.rssi) info.push(`liaison ${slave.rssi} dBm`);
+    if (!locPos(id)) info.push(id === '0' ? 'GPS en attente' : 'à placer');
+    row.children[0].textContent = `${i === 0 ? 'P' : i} · ${locName(id)}`;
+    row.children[1].textContent = info.join(' · ');
+    row.children[2].textContent = loc.placing === id ? 'Annuler' : id === '0' && locSaved.pos['0'] ? '🛰 GPS' : '📌 Placer';
+    locMarker(id, i === 0 ? 'P' : String(i));
+  });
+  if (!loc.centered && locPos('0')) {
+    loc.centered = true;
+    locMap.setView([locPos('0').lat, locPos('0').lon], 17);
+  }
+
+  // La zone, quand les trois sont placés et mesurent.
+  const nodes = ids.map(id => ({ pos: locPos(id), db: locLevel(id) }));
+  const ready = ids.length >= 3 && nodes.every(n => n.pos && n.db !== null);
+  let estimate = null;
+  if (ready && !loc.cal) estimate = locEstimate(nodes.map(n => ({ lat: n.pos.lat, lon: n.pos.lon, db: n.db })));
+  if (locOverlay) { locOverlay.remove(); locOverlay = null; }
+  if (estimate) {
+    const c = document.createElement('canvas');
+    c.width = c.height = estimate.grid;
+    const g = c.getContext('2d'), img = g.createImageData(c.width, c.height);
+    estimate.zone.forEach((z, k) => { if (z) img.data.set(z === 2 ? [220, 38, 38, 150] : [249, 115, 22, 80], 4 * k); });
+    g.putImageData(img, 0, 0);
+    locOverlay = L.imageOverlay(c.toDataURL(), estimate.bounds).addTo(locMap);
+  }
+
+  const missing = ids.find(id => !locPos(id));
+  const silent = ids.find(id => locLevel(id) === null);
+  let text;
+  if (!loc.slAt && now - loc.at > 5000) text = 'Pas de réponse : le firmware du timer est-il à jour ?';
+  else if (now - loc.busyAt < 3000) text = 'Le chrono utilise le récepteur : arrête le Laptimer';
+  else if (loc.placing) text = `Touche la carte pour placer : ${locName(loc.placing)}`;
+  else if (loc.cal) text = 'Calibrage… ne bouge rien';
+  else if (ids.length < 3) text = `Recherche des slaves… ${ids.length - 1} sur 2`;
+  else if (missing) text = missing === '0' ? 'En attente du GPS (ou place le principal à la main)' : `Place le ${locName(missing)} sur la carte`;
+  else if (silent) text = `Pas de mesure : ${locName(silent)}`;
+  else if (estimate) {
+    text = estimate.open ? 'Émetteur loin des scanners : seule la direction est indicative'
+                         : `Zone probable : environ ${Math.max(10, Math.round(estimate.width / 10) * 10)} m de large`;
+    if (!ids.every(id => id in locSaved.cal)) text += ' · pas encore calibré';
+  }
+  document.getElementById('loc-status').textContent = loc.note && now < loc.noteUntil ? loc.note : text;
+}
+
+function locSay(text) { loc.note = text; loc.noteUntil = performance.now() + 5000; locRender(); }
+
+function locCalEnd() {
+  const ids = locIds(), samples = loc.cal.samples;
+  loc.cal = null;
+  if (ids.length < 3 || !ids.every(id => (samples[id] || []).length >= 5)) { locSay('Calibrage raté : il manque des mesures'); return; }
+  const mean = ids.map(id => samples[id].reduce((a, v) => a + v, 0) / samples[id].length);
+  const middle = mean.reduce((a, v) => a + v, 0) / mean.length;
+  ids.forEach((id, i) => { locSaved.cal[id] = mean[i] - middle; });
+  locSave();
+  locSay(`Calibré (écarts : ${mean.map(v => (v - middle).toFixed(0)).join(' / ')} dB)`);
+}
+
+document.getElementById('id-loc').addEventListener('click', () => { if (idSel !== null) locOpen(idSel); });
+document.getElementById('loc-close').addEventListener('click', locClose);
+document.getElementById('loc-cal').addEventListener('click', () => {
+  if (!loc || loc.cal) return;
+  if (locIds().length < 3 || locIds().some(id => locLevel(id) === null)) { locSay('Il faut les trois scanners en train de mesurer'); return; }
+  if (!confirm('Pose les 3 scanners côte à côte, l’émetteur allumé à quelques mètres. Calibrer maintenant ?')) return;
+  loc.cal = { until: performance.now() + 5000, samples: {} };
+  locRender();
+});
+
+// ── Mise à jour du programme du récepteur C5 ────────────────────────
+// L'appli télécharge le fichier sur le site, l'envoie au S3 (texte, base64, avec
+// accusés de réception), qui le vérifie puis l'écrit dans le C5 par la liaison.
+// FW-BEGIN (logique sans écran, testée par firmware/tests/c5fw_test.js)
+const FW_CHUNK = 150;     // octets par ligne (une commande du S3 fait 239 caractères au plus)
+const FW_WINDOW = 12;     // lignes envoyées sans attendre (le S3 a 4 Ko de tampon)
+
+// La description d'une image ESP32-C5 : « 1.2.6+c5zero » et sa date. null : autre fichier.
+function fwImageInfo(bytes) {
+  const text = (at, n) => String.fromCharCode(...bytes.slice(at, at + n)).split('\0')[0];
+  if (bytes.length < 144 || bytes[0] !== 0xE9 || bytes[12] !== 23 || bytes[13] !== 0) return null;
+  if (bytes[32] !== 0x32 || bytes[33] !== 0x54 || bytes[34] !== 0xCD || bytes[35] !== 0xAB) return null;
+  return { version: text(48, 32), date: text(128, 16), time: text(112, 16) };
+}
+
+function fwDataLine(bytes, at) {
+  return `C5FW:D:${at},${btoa(String.fromCharCode(...bytes.slice(at, at + FW_CHUNK)))}\n`;
+}
+
+const FW_ERRORS = {
+  BUSY: 'Le C5 est occupé : arrête le Laptimer et réessaie',
+  NOC5: 'Le C5 ne répond pas au timer',
+  NOREPLY: 'Le C5 n’a pas répondu : son programme est trop ancien pour cette mise à jour',
+  BOARD: 'Ce programme n’est pas fait pour ce modèle de C5',
+  NOTC5: 'Ce fichier n’est pas un programme de C5',
+  CHECKSUM: 'Le fichier est arrivé abîmé : réessaie',
+  TIMEOUT: 'Envoi interrompu : réessaie',
+  MEM: 'Pas assez de mémoire sur le timer',
+  NOREBOOT: 'Le C5 n’a pas redémarré : il reviendra à l’ancien programme',
+};
+
+function fwParse(line) {
+  const f = line.trim().split(',');
+  if (f[0] !== 'FW') return null;
+  if (f[1] === 'READY') return { type: 'ready' };
+  if (f[1] === 'ACK') return { type: 'ack', n: Number(f[2]) };
+  if (f[1] === 'FLASH') return { type: 'flash', percent: Number(f[2]) };
+  if (f[1] === 'DONE') return { type: 'done', version: f[2] };
+  if (f[1] === 'ERR') return { type: 'error', error: f[2] };
+  return null;
+}
+
+// Envoie l'image et attend la fin. send(texte) écrit au timer ; next(ms) donne le message
+// suivant du timer (null si rien) ; say(texte) affiche l'avancement.
+async function fwTransfer(bytes, sha, send, next, say, now = () => performance.now()) {
+  const fail = m => { throw new Error(m && m.type === 'error' ? FW_ERRORS[m.error] || `Échec de la mise à jour (${m.error})` : 'Le timer ne répond pas : son firmware est-il à jour ?'); };
+  await send(`C5FW:BEGIN:${bytes.length},${sha}\n`);
+  let m = await next(5000);
+  if (!m || m.type !== 'ready') fail(m);
+  let acked = 0, sent = 0, movedAt = now();
+  while (acked < bytes.length) {
+    let batch = '';
+    while (sent < bytes.length && sent - acked < FW_WINDOW * FW_CHUNK) {
+      batch += fwDataLine(bytes, sent);
+      sent = Math.min(bytes.length, sent + FW_CHUNK);
+    }
+    if (batch) await send(batch);
+    m = await next(1500);
+    if (!m) {                                  // une ligne s'est perdue : on reprend là où le timer en est
+      if (now() - movedAt > 20000) fail(null);
+      sent = acked;
+      continue;
+    }
+    for (; m; m = await next(0)) {             // tous les accusés déjà arrivés
+      if (m.type === 'error') fail(m);
+      if (m.type === 'ack' && m.n > acked) { acked = m.n; movedAt = now(); }
+    }
+    say(`Envoi au timer… ${Math.floor(acked * 100 / bytes.length)} %`);
+  }
+  await send('C5FW:END\n');
+  say('Vérification…');
+  for (;;) {
+    m = await next(40000);
+    if (!m || m.type === 'error') fail(m);
+    if (m.type === 'flash') say(`Écriture dans le C5… ${m.percent} %`);
+    if (m.type === 'done') return m.version;
+  }
+}
+
+// File des messages du timer : push() à leur arrivée, next(ms) pour les prendre un par un.
+function fwQueue() {
+  const waiting = [];
+  let wake = null;
+  return {
+    push(m) { waiting.push(m); if (wake) wake(); },
+    async next(ms) {
+      if (!waiting.length && ms) await new Promise(r => { wake = r; setTimeout(r, ms); });
+      wake = null;
+      return waiting.shift() || null;
+    },
+  };
+}
+// FW-END
+
+function fwOnLine(line) {
+  const m = fwParse(line);
+  if (fw && m) fw.push(m);
+}
+
+async function fwUpdate() {
+  const button = document.getElementById('btn-c5fw');
+  const say = text => { document.getElementById('c5fw-status').textContent = text; };
+  if (!writer) { say('Connecte d’abord le timer'); return; }
+  if (fw) return;
+  button.disabled = true;
+  try {
+    say('Téléchargement du programme…');
+    const resp = await fetch(`c5/firmware.bin?t=${Date.now()}`, { cache: 'no-store' }).catch(() => null);
+    if (!resp || !resp.ok) throw new Error('Programme introuvable : il faut une connexion internet');
+    const bytes = new Uint8Array(await resp.arrayBuffer());
+    const info = fwImageInfo(bytes);
+    if (!info) throw new Error(FW_ERRORS.NOTC5);
+    if (!confirm(`Mettre à jour le C5 avec le programme ${info.version} du ${info.date} à ${info.time} ?\n\nEnviron 2 minutes. Laisse le timer allumé.`)) { say(''); return; }
+    const sha = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)), b => b.toString(16).padStart(2, '0')).join('');
+    fw = fwQueue();
+    const send = text => writer ? writer.write(text) : Promise.reject(new Error('Timer déconnecté'));
+    const version = await fwTransfer(bytes, sha, send, ms => fw.next(ms), say);
+    say(`✅ C5 à jour (${version})`);
+  } catch (e) {
+    writer?.write('C5FW:ABORT\n').catch(() => {});
+    say(`❌ ${e.message}`);
+  } finally {
+    fw = null;
+    button.disabled = false;
+  }
+}
+document.getElementById('btn-c5fw').addEventListener('click', fwUpdate);
 
 const ID_COLORS = { DJI: '#1d4ed8', HDZERO: '#7c3aed', ANALOG: '#c2410c', WAIT: '#374151' };
 

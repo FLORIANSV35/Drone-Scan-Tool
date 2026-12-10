@@ -31,6 +31,8 @@
 #include "config.h"
 #include "BleUart.h"
 #include "C5Link.h"
+#include "Slaves.h"
+#include "C5Update.h"
 #include "RidFrames.h"
 #include "IntBackpack.h"
 #include "RaceCtl.h"
@@ -533,6 +535,8 @@ void cleanBalises() {
 void checkCommand() {
   bleUartPhyPoll();
   c5LinkPoll();
+  slavesPoll();
+  c5UpdatePoll();
   ibpPoll();
   racePoll();
   while (Serial.available()) {
@@ -593,6 +597,8 @@ void handleCommand(const char* cmd) {
     Serial.printf("ACK:FOCUS=%d\n",focusCount); return;
   }
   if (bleUartHandlePhyCommand(cmd)) return;
+  if (c5UpdateHandleCommand(cmd)) return;
+  if (slavesHandleCommand(cmd)) return;
   if (c5LinkHandleCommand(cmd)) return;
   if (raceHandleCommand(cmd)) return;
   if (ibpHandleCommand(cmd)) return;
@@ -656,6 +662,7 @@ void setup() {
   c5SweepConfigure(rangeMin, rangeMax, freqStep);
   bleUartBegin("DroneScanTool"); // pour l'APK Android, qui n'a pas Web Serial
   c5LinkBegin();                 // récepteur ESP32-C5 sur UART1 (voir C5Link.h)
+  slavesBegin();                 // scanners secondaires pour la localisation (voir Slaves.h)
 
   Serial.begin(BAUD_RATE); // -> IO.begin(), demarre le vrai Serial (voir macro plus haut)
   delay(500); // attendre USB CDC

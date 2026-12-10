@@ -184,7 +184,7 @@ arduino-cli upload  -p <port> --fqbn esp32:esp32:esp32c3:CDCOnBoot=cdc .
 
 Real ExpressLRS/RotorHazard backpacks pair by sharing a **binding phrase**: both ends hash it into the same ESP-NOW group address, computed here the same way as the ExpressLRS Configurator (so it pairs with any officially-built backpack, e.g. HDZero goggles, given the same phrase). The phrase is stored on the ESP only (never in this repository — `config.h` only has a placeholder).
 
-Set it from the web app (Outils → "Backpack (C3)" while the backpack is connected over Bluetooth), or with `BACKPACK:PHRASE:<phrase>`; the device answers `ACK:PHRASE=<phrase>,UID=<12 hex digits>` so both ends can be compared, `BACKPACK:PHRASE?` reads it back, and **the backpack restarts** when it changes — the VRx only accepts packets whose *source* address is its own UID, and the radio's source address is fixed at boot.
+Set it from the web app (connection window → "Réglages du backpack" while the backpack is connected over Bluetooth), or with `BACKPACK:PHRASE:<phrase>`; the device answers `ACK:PHRASE=<phrase>,UID=<12 hex digits>` so both ends can be compared, `BACKPACK:PHRASE?` reads it back, and **the backpack restarts** when it changes — the VRx only accepts packets whose *source* address is its own UID, and the radio's source address is fixed at boot.
 
 Alternatively, pair interactively without a phrase: put both devices into binding mode (`BACKPACK:BIND`, the BOOT/bind button, or `MSP_ELRS_BACKPACK_SET_MODE 'B'` from RotorHazard). The device replies `ACK:BIND=OK,UID=...` once paired, or `ACK:BIND=TIMEOUT` after 2 minutes with no peer.
 

@@ -48,6 +48,8 @@ self.addEventListener('fetch', (event) => {
   // (tile.openstreetmap.org) et tout autre tiers passent en direct,
   // en échouant simplement s'il n'y a pas de réseau.
   if (url.origin !== self.location.origin) return;
+  // Le programme du C5 : toujours le dernier, jamais gardé en cache.
+  if (url.pathname.includes('/c5/')) return;
   if (event.request.method !== 'GET') return;
 
   // La page elle-même (navigation / index.html) : réseau d'abord, cache en

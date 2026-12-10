@@ -44,10 +44,16 @@ index cbb4b2c..6b4ac65 100644
  const Stats& stats();
  
 diff --git a/multipilot/src/main.cpp b/multipilot/src/main.cpp
-index d294795..d587dba 100644
+index d294795..89534ac 100644
 --- a/multipilot/src/main.cpp
 +++ b/multipilot/src/main.cpp
-@@ -19,9 +19,11 @@
+@@ -14,14 +14,17 @@
+ #include <stdlib.h>
+ #include <string.h>
+ 
++#include "driver/gpio.h"
+ #include "dump.h"
+ #include "esp_cpu.h"
  #include "esp_rom_sys.h"
  #include "esp_timer.h"
  #include "frame.h"
@@ -59,7 +65,7 @@ index d294795..d587dba 100644
  #include "meter.h"
  #include "node.h"
  #include "radio.h"
-@@ -188,6 +190,23 @@ public:
+@@ -188,6 +191,23 @@ public:
          return ok;
      }
      int gainMax() override { return radio::gainMax(); }
@@ -83,7 +89,7 @@ index d294795..d587dba 100644
  
      // Scan-mode CPU cycles per stage. `between` is the node's work from one
      // measure() to the next hop inside a cycle (filter, value); `boundary`
-@@ -621,6 +640,18 @@ void handle(char* line) {
+@@ -621,6 +641,18 @@ void handle(char* line) {
          if (cfg.scanning) nodelink::deactivate();
          resetFilters();
          say("scan %s\n", cfg.scanning ? "on" : "off");
@@ -102,6 +108,19 @@ index d294795..d587dba 100644
      } else if (!strcmp(cmd, "node")) {
          nodelink::console(arg);
      } else if (!strcmp(cmd, "pilots") && arg) {
+@@ -811,6 +843,12 @@ void scanTask(void*) {
+ }  // namespace
+ 
+ extern "C" void app_main(void) {
++#ifndef STATUS_LED_XIAO
++    // Waveshare ESP32-C5-Zero antenna switch on GPIO26: low = on-board antenna,
++    // high = external antenna on the IPEX connector. The XIAO has no switch.
++    gpio_set_level(GPIO_NUM_26, 1);
++    gpio_set_direction(GPIO_NUM_26, GPIO_MODE_OUTPUT);
++#endif
+     hostlink::begin();
+     statusled::begin();
+     xTaskCreate(scanTask, "scan", 8192, nullptr, 10, nullptr);
 diff --git a/multipilot/src/node_core.cpp b/multipilot/src/node_core.cpp
 index 43699f1..fa2837b 100644
 --- a/multipilot/src/node_core.cpp

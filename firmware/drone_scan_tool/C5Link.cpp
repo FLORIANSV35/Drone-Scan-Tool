@@ -1,6 +1,8 @@
 // Voir C5Link.h. Ce fichier n'a PAS la macro "#define Serial IO" du .ino : Serial
 // y est l'USB réel, Serial1 l'UART vers le C5, et IO le flux texte (BLE + USB).
 #include "C5Link.h"
+#include "LocMeter.h"
+#include "C5Update.h"
 #include "C5Parser.h"
 #include "LapEngine.h"
 #include "RaceCtl.h"
@@ -37,6 +39,7 @@ static uint16_t  s_picW = 0, s_picH = 0;
 static uint16_t  s_picSendMhz = 0, s_picStep = 0;  // 0 = en-tête, 1..H = rangées, H+1 = fin
 static uint16_t        s_pilots[C5_SLOTS] = {0};
 static char            s_status[C5_LINE_MAX] = "";  // dernière ligne "S,…" du C5
+static uint32_t        s_statusAt = 0;              // quand elle est arrivée
 static volatile bool   s_inScan = false;
 static volatile uint32_t s_drops = 0;
 static portMUX_TYPE    s_mux = portMUX_INITIALIZER_UNLOCKED;
@@ -157,6 +160,7 @@ static void picPoll() {
 }
 
 static void onLine(const char *payload, void *) {
+  if (payload[0] == 'u' && payload[1] == ',') { c5UpdateOnLine(payload); return; }
   if (payload[0] == 'v' && payload[1] == ',') { picOnHeader(payload); return; }
   if (payload[0] == 'd' && payload[1] == ',') { picOnData(payload); return; }
   if (payload[0] == 'i' && payload[1] == ',') {          // i,<MHz>,<type>,<votes>,<mesures>,<dBm>
@@ -167,8 +171,10 @@ static void onLine(const char *payload, void *) {
     return;
   }
   if (payload[0] == 'S' && payload[1] == ',') {
+    c5UpdateOnLine(payload);
     portENTER_CRITICAL(&s_mux);
     strncpy(s_status, payload, sizeof(s_status) - 1); s_status[sizeof(s_status) - 1] = 0;
+    s_statusAt = millis();
     portEXIT_CRITICAL(&s_mux);
     // S,<MHz>,<gain>,<state>,... : state = 4e champ
     const char *p = payload; int field = 0;
@@ -248,6 +254,35 @@ static void swOnRecord(const C5Record &r) {
   }
 }
 
+// ── Localisation (Slaves.h) : le C5 reste sur une seule fréquence ─────
+// Son niveau part en "LOC,<MHz>,0,<niveau>" (0 = ce scanner, les slaves donnent leur identifiant).
+static volatile uint16_t s_locMhz = 0;      // demandée, 0 = pas de localisation
+static uint16_t s_locTuned = 0;             // donnée au C5
+static uint32_t s_locSentAt = 0, s_locRecordAt = 0;
+static LocMeter s_locMeter;
+
+void c5LocSet(uint16_t mhz) { s_locMhz = mhz; }
+
+static void locStep(uint32_t now) {
+  // (Re)donne l'ordre au C5 si la fréquence change ou s'il ne mesure plus.
+  if (s_locTuned == s_locMhz && (now - s_locRecordAt <= 500 || now - s_locSentAt <= 500)) return;
+  s_locTuned = s_locMhz;
+  s_locSentAt = now;
+  s_locMeter.reset();
+  char p[40]; snprintf(p, sizeof(p), "P,%u,0,0,0,0,0,0,0", (unsigned)s_locTuned);
+  sendLine(p);
+}
+
+static void locOnRecord(const C5Record &r) {
+  // Les premiers enregistrements après l'ordre peuvent encore être ceux d'avant.
+  if (r.mask != 1 || r.failed[0] || s_locTuned != s_locMhz || millis() - s_locSentAt < 50) return;
+  s_locRecordAt = millis();
+  uint16_t level;
+  if (!s_locMeter.add(r.value[0], r.t[0] / 1000, &level)) return;
+  char line[32]; snprintf(line, sizeof(line), "LOC,%u,0,%u\n", (unsigned)s_locTuned, level);
+  enqueue(line);
+}
+
 static void swStep(uint32_t now) {
   if (s_idMhz) {
     if (millis() - s_idSentAt <= ID_TIMEOUT_MS) { s_swState = SW_IDLE; return; }   // on reprendra au même groupe
@@ -262,6 +297,8 @@ static void swStep(uint32_t now) {
     enqueue(line);
   }
   if (s_picReady) { s_swState = SW_IDLE; return; }   // le Bluetooth est occupé par l'image
+  if (!s_streaming && s_locMhz) { locStep(now); s_swState = SW_IDLE; return; }
+  if (!s_locMhz) s_locTuned = 0;
   if (s_streaming || s_swN == 0) { s_swState = SW_IDLE; s_swIdx = 0; return; }
   switch (s_swState) {
     case SW_IDLE:
@@ -283,6 +320,7 @@ static void onRecord(const C5Record &r, void *) {
   for (int i = 0; i < C5_SLOTS; i++) if ((r.mask & (1u << i)) && !r.failed[i]) m |= (uint8_t)(1u << i);
   s_seenMask |= m;
   if (s_streaming) { if (s_dec) s_dec->add(r); }
+  else if (s_locMhz) locOnRecord(r);
   else swOnRecord(r);
 }
 
@@ -343,6 +381,13 @@ static void c5Task(void *) {
       got += n;
     }
     uint32_t now = millis();
+    // Mise à jour du C5 : le fil ne sert qu'à elle.
+    if (c5UpdateActive()) {
+      c5UpdateStep(now);
+      s_swState = SW_IDLE;
+      if (!got) vTaskDelay(1);
+      continue;
+    }
     // Tant que le C5 n'est pas en mode SCAN avec notre liste (il a redémarré, ou
     // la commande s'est perdue), on la renvoie toutes les 250 ms.
     if (s_streaming && !s_inScan && now - lastResend > 250) { lastResend = now; sendPilots(); }
@@ -519,6 +564,24 @@ static void lapHandleCommand(const char *c) {
 }
 
 bool c5LinkPilotsActive() { return s_streaming; }
+bool c5LinkIdle() { return !s_streaming && !s_idMhz && !s_picMhz && !s_picReady && !s_locMhz; }
+
+// « S,<MHz>,<gain>,<état>,<fw>,<version>,<carte> » : les deux derniers champs, si le C5 a parlé récemment.
+bool c5Identity(char *version, size_t versionSize, char *board, size_t boardSize) {
+  char st[sizeof(s_status)];
+  portENTER_CRITICAL(&s_mux);
+  memcpy(st, s_status, sizeof(st));
+  uint32_t at = s_statusAt;
+  portEXIT_CRITICAL(&s_mux);
+  if (!st[0] || millis() - at > 3000) return false;
+  const char *p = st;
+  for (int i = 0; i < 5 && p; i++) { p = strchr(p, ','); if (p) p++; }
+  const char *comma = p ? strchr(p, ',') : nullptr;
+  if (!comma) return false;
+  snprintf(version, versionSize, "%.*s", (int)(comma - p), p);
+  snprintf(board, boardSize, "%s", comma + 1);
+  return true;
+}
 
 // ── Interface avec RaceCtl ──
 void c5LinkSetPassListener(void (*cb)(uint8_t, uint32_t)) { s_passCb = cb; }

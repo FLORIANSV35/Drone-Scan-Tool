@@ -115,4 +115,17 @@ cd multipilot && pio run -e c5zero -t upload --upload-port <port>
 
 Use PlatformIO Core **6.1.18** with Python 3.10-3.13 (6.2 fails to link with this platform).
 
+**Antenna:** this build uses the **external antenna** of the Waveshare ESP32-C5-Zero (IPEX connector): it drives the
+board's antenna switch (GPIO26 high). Plug an antenna in, or the C5 will hardly hear anything. Signal levels differ
+from the on-board antenna, so the lap-timer and localization calibrations have to be redone.
+
 To go back to the official firmware, flash C5MK's `release/c5zero/` files as its `release/README.md` describes.
+
+## Update from the app
+
+Once a C5 runs this firmware (the first flash has to go through its USB port), it can be updated through the timer, over
+the two link wires: in the app, connection panel, **⬆ Mettre à jour le C5**. The app downloads `c5/firmware.bin` from
+its website, sends it to the S3 (`C5FW:` commands, see `C5Update.h`), which checks it and writes it into the C5
+(C5MK's "firmware update" link protocol). The C5 goes back to the old firmware by itself if the new one doesn't start.
+
+To offer a new build: copy `multipilot/.pio/build/c5zero/firmware.bin` to `web/c5/` and upload it with the app.

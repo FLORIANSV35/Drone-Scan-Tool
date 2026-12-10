@@ -17,6 +17,9 @@ android/*.aab
 android/*.idsig
 
 
+# Programme du C5 proposé par l'appli : une copie de la compilation, envoyée par FTP.
+web/c5/*.bin
+
 # Sorties de compilation arduino-cli (compile -e)
 firmware/*/build/
 

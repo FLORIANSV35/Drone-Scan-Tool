@@ -29,6 +29,7 @@ static bool s_lastInputBle = false; // d'où vient le dernier octet lu
 DualSerial IO;
 
 void DualSerial::begin(unsigned long baud) {
+  Serial.setRxBufferSize(4096);   // la mise à jour du C5 arrive par paquets de plusieurs lignes
   Serial.begin(baud);
 }
 
@@ -88,6 +89,17 @@ static bool applyPhy(uint16_t connHandle) {
   return s_server->updatePhy(connHandle, BLE_GAP_LE_PHY_1M_MASK, BLE_GAP_LE_PHY_1M_MASK, 0);
 }
 
+// L'annonce au téléphone. Avec l'annonce étendue (drone_scan_tool, pour joindre les slaves
+// en longue portée), la bibliothèque change d'interface : on annonce alors en « legacy »,
+// ce que tous les téléphones voient, comme avant.
+static void restartAdvertising() {
+#if CONFIG_BT_NIMBLE_EXT_ADV
+  NimBLEDevice::startAdvertising(0);
+#else
+  NimBLEDevice::startAdvertising();
+#endif
+}
+
 class BleUartServerCallbacks : public NimBLEServerCallbacks {
   void onPhyUpdate(NimBLEConnInfo &, uint8_t, uint8_t) override {
     s_phyDirty = true; // annoncé depuis loop() (bleUartPhyPoll), pas depuis la tâche BLE
@@ -108,7 +120,7 @@ class BleUartServerCallbacks : public NimBLEServerCallbacks {
     // 0x08 = délai de supervision (liaison perdue), 0x13 = le client a coupé,
     // 0x16 = coupé par nous, 0x3E = connexion non établie.
     Serial.printf("LOG:BLE_DISCONNECT reason=0x%02X (%d)\n", reason & 0xFF, reason);
-    NimBLEDevice::startAdvertising();
+    restartAdvertising();
   }
 };
 static BleUartServerCallbacks bleServerCallbacks;
@@ -133,12 +145,28 @@ void bleUartBegin(const char *deviceName) {
   // 1024 bytes each way is comfortably more than our longest line (a JSON
   // drone-beacon record); NimBLEStreamServer chunks to the negotiated MTU
   // internally, so lines longer than one BLE packet aren't our problem.
-  bleStream.begin(NimBLEUUID(BLE_UART_SERVICE_UUID), NimBLEUUID(BLE_UART_CHAR_UUID), 1024, 1024, false);
+  // 4 Ko en réception pour les mêmes paquets (au-delà, NimBLE jette ce qui arrive).
+  bleStream.begin(NimBLEUUID(BLE_UART_SERVICE_UUID), NimBLEUUID(BLE_UART_CHAR_UUID), 1024, 4096, false);
 
   // Le nom dans le paquet d'annonce lui-même, l'UUID de service (128 bits =
   // 18 octets, trop gros pour tenir avec un nom) dans la réponse de scan.
   // Sinon NimBLE met le nom dans la réponse de scan, que Chrome sur Android
   // n'affiche pas : le sélecteur ne montrait que des adresses MAC.
+#if CONFIG_BT_NIMBLE_EXT_ADV
+  NimBLEExtAdvertisement advData(BLE_HCI_LE_PHY_1M, BLE_HCI_LE_PHY_1M);
+  advData.setLegacyAdvertising(true);
+  advData.setConnectable(true);
+  advData.setScannable(true);
+  advData.setFlags(BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP);
+  advData.setName(deviceName);
+  NimBLEExtAdvertisement scanData(BLE_HCI_LE_PHY_1M, BLE_HCI_LE_PHY_1M);
+  scanData.setLegacyAdvertising(true);
+  scanData.addServiceUUID(NimBLEUUID(BLE_UART_SERVICE_UUID));
+  NimBLEExtAdvertising *adv = NimBLEDevice::getAdvertising();
+  adv->setInstanceData(0, advData);
+  adv->setScanResponseData(0, scanData);
+  adv->start(0);
+#else
   NimBLEAdvertising *adv = NimBLEDevice::getAdvertising();
   NimBLEAdvertisementData advData;
   advData.setFlags(BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP);
@@ -149,6 +177,7 @@ void bleUartBegin(const char *deviceName) {
   adv->setScanResponseData(scanData);
   adv->enableScanResponse(true);
   adv->start();
+#endif
 }
 
 bool bleUartSetPhy(uint8_t phy) {
