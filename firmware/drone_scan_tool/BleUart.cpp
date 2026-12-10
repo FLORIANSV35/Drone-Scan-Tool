@@ -12,12 +12,19 @@
 #define BLE_UART_SERVICE_UUID "6E400001-B5A3-F393-E0A9-E50E24DCCA9E"
 #define BLE_UART_CHAR_UUID    "6E400002-B5A3-F393-E0A9-E50E24DCCA9E"
 
-static NimBLEStreamServer bleStream;
+// NimBLE ne relance pas toujours l'envoi après un échec : le reste attend alors l'écriture
+// suivante. drainTx() est protégé, d'où cette sous-classe (voir bleUartKick).
+class UartStream : public NimBLEStreamServer {
+public:
+  void kick() { drainTx(); }
+};
+static UartStream bleStream;
 
 // Set by setBleOnly(true) when entering backpack mode: the real Serial is
 // then RotorHazard's MSP link and IO must neither read from it nor write to
 // it, only to/from BLE.
 static bool s_bleOnly = false;
+static bool s_lastInputBle = false; // d'où vient le dernier octet lu
 
 DualSerial IO;
 
@@ -36,9 +43,11 @@ int DualSerial::available() {
 }
 
 int DualSerial::read() {
-  if (!s_bleOnly && Serial.available()) return Serial.read();
-  if (bleStream.ready())  return bleStream.read();
-  return -1;
+  if (!s_bleOnly && Serial.available()) { s_lastInputBle = false; return Serial.read(); }
+  if (!bleStream.ready()) return -1;
+  int c = bleStream.read();
+  if (c >= 0) s_lastInputBle = true;
+  return c;
 }
 
 int DualSerial::peek() {
@@ -103,6 +112,16 @@ class BleUartServerCallbacks : public NimBLEServerCallbacks {
   }
 };
 static BleUartServerCallbacks bleServerCallbacks;
+
+bool bleUartRoom(size_t n) { return !bleStream.ready() || bleStream.availableForWrite() >= n; }
+bool bleUartLastInputBle() { return s_lastInputBle; }
+void bleUartKick() {
+  static uint32_t kickedAt = 0;
+  if (millis() - kickedAt < 5 || !bleStream.ready()) return;
+  kickedAt = millis();
+  bleStream.kick();
+}
+void bleUartWrite(const uint8_t *buffer, size_t size) { if (bleStream.ready()) bleStream.write(buffer, size); }
 
 void bleUartBegin(const char *deviceName) {
   NimBLEDevice::init(deviceName);

@@ -1,14 +1,15 @@
-# Signal identification in C5MK: analog / HDZero / DJI
+# Signal identification and analog pictures in C5MK
 
-Adds one command to the lap timer's ESP32-C5 firmware, so the same board scans, times laps and says what kind of
-video signal is on a frequency. Nothing else changes.
+Adds two commands to the lap timer's ESP32-C5 firmware, so the same board scans, times laps, says what kind of
+video signal is on a frequency (analog / HDZero / DJI) and takes a still picture of an analog one.
 
 ## Licence and credit
 
 This folder is a modification of **[FPVGate C5MK](https://github.com/LouisHitchcock/FPVGateC5MK) by Louis Hitchcock**
 (release v1.2.6), and is licensed like it, **[CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/):
 non-commercial use only**. It is not covered by this repository's GPL-3.0. Changes: `ident.cpp`, `ident.h`,
-`sigid_rhythm.h` (new) and `c5mk.patch` (the `I` link command and the `id` console command).
+`sigid_rhythm.h`, `picture.cpp`, `picture.h`, `vpic.h` (new) and `c5mk.patch` (the `I` and `V` link commands, the `id`
+and `pic` console commands, a quicker capture in `dump.cpp`).
 
 The 2.5 ms DJI frame figure comes from FPVDesktopWiFiReceiver / fpvDROID; no code from them is used.
 
@@ -61,12 +62,54 @@ lower level (-85 to -90 dBm). Not tested: weak signals, several transmitters at 
 Host test of the frame rule:
 `cc -std=c11 -Wall -I firmware/c5mk_ident firmware/tests/c5mk_framed_test.c -o /tmp/framedtest && /tmp/framedtest`.
 
+## Picture of an analog signal
+
+In the app, Scanner tab, **🔍 Type** → **Manuel**: tap the signal, then **📷 Get picture**. The sweep stops and a
+240×180 black-and-white picture appears. Analog only: HDZero and DJI are digital and proprietary. Two kinds:
+
+- **⚡ Image** (what Get picture takes, about 0.5 s): one video field, so nothing moves in it, but it is coarse and the
+  on-screen text is hard to read.
+- **🔤 OSD** (about 1 s): a long exposure. The on-screen text, which doesn't move, comes out sharp; the rest is smeared.
+
+Over Bluetooth the whole picture is on the phone in about 3 s (Image) and 3.5 s (OSD), 2 s of which is the transfer.
+A picture asked over Bluetooth is sent over Bluetooth only: the USB port, at 115200 baud, would slow it down.
+
+- App to S3: `C5:PIC:5658` (or `C5:PIC:5658,OSD`) → `PIC,5658,B,240,180`, one `PIC,5658,R,<row>,<pixels>` per row, `PIC,5658,E`
+  (or `PIC,5658,NONE`: no analog video there). A pixel is one character, `'0' + grey / 4`.
+- Link to the C5: `V,5658` (long exposure: `W,5658`) → `v,5658,B,240,180`, `d,<n>,<80 pixels>`, `v,5658,E` (or `v,5658,NONE`).
+- C5 USB console: `pic 5658` or `pic 5658 osd` prints the picture in hexadecimal.
+
+**How it works** (`vpic.h`). The radio can only record 102 µs at a time, about 1.6 video lines. Both pictures take
+two steps:
+
+1. **Find the timing** (0.1 to 1 s): captures at random moments are FM-demodulated; the line period is fitted over all
+   the sync pulses seen, and the vertical sync gives the top of the picture. NTSC or PAL is detected.
+2. **Take the picture** from **one video field** (1/60 s), so that nothing in it has time to move: a capture is aimed at
+   a line, painted, then the next one at the first line still to come. To keep up, the painting is coarse (a lookup
+   table instead of arctangents, 3 samples per pixel). It gets about 80 of the 240 lines; the others are interpolated.
+   Large shapes are clean, small on-screen text is hard to read.
+
+The long exposure repeats step 2 until a second has passed (at least 12 fields), starting each field on a different
+line, and averages: every line gets caught many times over. Between fields the timing is nudged to stay on the
+transmitter's.
+
+The 53 KB of buffers sit in the unused half of the SRAM bank reserved for the radio, which the console command
+`sramtest` checks.
+
+Tried on a real transmitter on R1 (NTSC, a few metres away) on 2026-12-10, with the camera being waved around.
+Earlier versions: random captures over 3 s for the long exposure (more stripes, three times longer); for the snapshot,
+one aimed capture per line over 6 fields (0.1 s), which gave a comb effect on movement. Not tested: PAL on real
+hardware, weak signals.
+
+Host test on a simulated transmitter:
+`cc -O2 -Wall -I firmware/c5mk_ident firmware/tests/c5mk_picture_test.c -lm -o /tmp/pictest && /tmp/pictest`.
+
 ## Build and flash
 
 ```sh
 git clone https://github.com/LouisHitchcock/FPVGateC5MK && cd FPVGateC5MK && git checkout v1.2.6
 git apply <repo>/firmware/c5mk_ident/c5mk.patch
-cp <repo>/firmware/c5mk_ident/{ident.cpp,ident.h,sigid_rhythm.h} multipilot/src/
+cp <repo>/firmware/c5mk_ident/{ident.cpp,ident.h,sigid_rhythm.h,picture.cpp,picture.h,vpic.h} multipilot/src/
 cd multipilot && pio run -e c5zero -t upload --upload-port <port>
 ```
 

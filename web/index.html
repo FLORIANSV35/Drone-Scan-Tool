@@ -398,6 +398,15 @@
   .btn-idmode.active { background: #dbeafe; color: #1e3a8a; }
   #id-run { border-color: var(--acc); color: var(--acc); }
   #id-run[hidden] { display: none; }
+  #id-pic { border-color: var(--acc); color: var(--acc); }
+  #id-pic[hidden], #pic-view[hidden] { display: none; }
+  /* Photo d'un signal analogique, par-dessus le scanner */
+  #pic-view { position: fixed; inset: 0; z-index: 1000; display: flex; align-items: center; justify-content: center; padding: 12px; background: rgba(0,0,0,.75); }
+  #pic-card { display: flex; flex-direction: column; gap: 8px; width: min(720px, 100%, calc((100vh - 130px) * 4 / 3)); }
+  #pic-title { color: #fff; font-size: 14px; font-weight: 700; }
+  #pic-canvas { width: 100%; aspect-ratio: 4 / 3; background: #000; border-radius: var(--r); }
+  #pic-status { color: #d1d5db; font-size: 13px; min-height: 18px; }
+  #pic-actions { display: flex; gap: 8px; justify-content: flex-end; }
   #cv { touch-action: none; }
   #dd-analyse-trigger.has-on { border-color: var(--acc); color: var(--acc); background: #eff6ff; }
 
@@ -1290,6 +1299,18 @@
 </style>
 </head>
 <body>
+<div id="pic-view" role="dialog" aria-modal="true" aria-labelledby="pic-title" hidden>
+  <div id="pic-card">
+    <div id="pic-title"></div>
+    <canvas id="pic-canvas" width="240" height="180"></canvas>
+    <div id="pic-status" aria-live="polite"></div>
+    <div id="pic-actions">
+      <button type="button" id="pic-fast" class="btn-toggle" title="Photo instantanée : rien n’a le temps de bouger">⚡ Image</button>
+      <button type="button" id="pic-osd" class="btn-toggle" title="Pose longue : le texte de l’OSD ressort net">🔤 OSD</button>
+      <button type="button" id="pic-close" class="btn-toggle">Fermer</button>
+    </div>
+  </div>
+</div>
 
 <!-- ═══ HEADER (bande fine, repliée par défaut) ═══════════ -->
 <div id="header">
@@ -1386,6 +1407,7 @@
         <button type="button" class="btn-idmode" data-mode="auto" title="Règle un seuil sur le graphe : tout ce qui le dépasse est identifié">Auto</button>
       </div>
       <button type="button" id="id-run" class="btn-toggle" hidden>Identifier</button>
+      <button type="button" id="id-pic" class="btn-toggle" title="Photo de la vidéo à cette fréquence (analogique seulement)" hidden>📷 Get picture</button>
       <!-- Menu déroulant Filtres (bandes + analyse) -->
       <div id="sc-filters-dd">
         <button id="dd-analyse-trigger" class="btn-toggle" aria-expanded="false">⚗ Filtres ▾</button>
@@ -2401,6 +2423,8 @@ async function startReading() {
           handleDiag(line.slice(5));
         } else if (line.startsWith('ID,')) {
           idOnLine(line);   // type de signal identifié par le C5
+        } else if (line.startsWith('PIC,')) {
+          picOnLine(line);  // photo d'un signal analogique, rangée par rangée
         } else if (line.startsWith('R,')) {
           // Signal des pilotes mesuré par le C5 (voir ltOnC5Window dans le Laptimer)
           if (typeof window.ltOnC5Window === 'function') window.ltOnC5Window(line);
@@ -3817,6 +3841,7 @@ let idMode = 'manual';
 let idSel = null;                  // fréquence pointée (manuel)
 let idResults = [];                // réponses affichées sur le graphe
 let idPending = null;              // demande en cours : {freq, region, at}
+let picPending = null;             // photo en cours : {freq, at, w, h, rows}
 let idQuietUntil = 0;              // auto : pause entre deux demandes, pour que le balayage avance
 let idMsg = '', idMsgUntil = 0;
 let idDragging = false;
@@ -3829,13 +3854,16 @@ function idSay(msg) { idMsg = msg; idMsgUntil = performance.now() + 5000; }
 function idUpdateButton() {
   const b = document.getElementById('id-run');
   b.hidden = idMode !== 'manual' || idSel === null;
-  b.disabled = !!idPending;
+  b.disabled = !!idPending || !!picPending;
   b.textContent = idPending ? 'Écoute…' : `Identifier ${idSel} MHz`;
+  const p = document.getElementById('id-pic');
+  p.hidden = b.hidden;
+  p.disabled = b.disabled;
 }
 
 function idAsk(freq, region) {
   if (!writer) { idSay('Connecte d’abord le timer'); return; }
-  if (idPending) return;
+  if (idPending || picPending) return;
   idPending = { freq, region: region || null, at: performance.now() };
   writer.write(`C5:ID:${freq}\n`).catch(() => {});
   idUpdateButton();
@@ -3885,7 +3913,7 @@ function idTick() {
   if (idThr === null || idDragging) return;
   const regions = idLiveRegions();
   idResults = idVisible(idResults, regions);   // passé sous le seuil : l'étiquette est effacée
-  if (!writer || idPending || now < idQuietUntil || !idScannerVisible()) return;
+  if (!writer || idPending || picPending || now < idQuietUntil || !idScannerVisible()) return;
   const next = idNext(regions, idResults, now);
   if (next) idAsk(next.freq, next.region);
 }
@@ -3937,6 +3965,106 @@ document.querySelectorAll('.btn-idmode').forEach(b => b.addEventListener('click'
 document.getElementById('id-run').addEventListener('click', () => { if (idSel !== null) idAsk(idSel, null); });
 // Le bouton « Identifier » peut faire passer la barre sur deux lignes : le graphe se redimensionne.
 if (window.ResizeObserver) new ResizeObserver(resize).observe(document.getElementById('wrap'));
+
+// ── Photo d'un signal analogique (« Get picture ») ───────────────────
+// Le C5 reconstitue une image à partir de la vidéo captée à la fréquence pointée (quelques
+// secondes, le balayage attend), le S3 la transmet rangée par rangée.
+// PIC-BEGIN (logique sans écran, testée par firmware/tests/picture_test.js)
+const PIC_ERRORS = {
+  NONE: 'Pas de vidéo analogique ici (la photo ne marche qu’en analogique)',
+  BUSY: 'Photo impossible pendant le chrono ou une autre mesure',
+  ERR_FREQ: 'Fréquence hors de portée du récepteur (5180–5917 MHz)',
+  NOREPLY: 'Le récepteur C5 ne répond pas : firmware sans photo ?',
+  ERR: 'Le timer n’a pas pu faire la photo',
+};
+
+// « PIC,5658,B,240,180 » · « PIC,5658,R,<rangée>,<pixels> » · « PIC,5658,E » · « PIC,5658,NONE »
+function picParse(line) {
+  const f = line.split(',');
+  const freq = parseInt(f[1], 10);
+  if (f[0] !== 'PIC' || !freq || !f[2]) return null;
+  if (f[2] === 'B') {
+    const w = +f[3], h = +f[4];
+    return w > 0 && w <= 640 && h > 0 && h <= 480 ? { freq, type: 'begin', w, h } : null;
+  }
+  if (f[2] === 'R') {
+    // Les pixels peuvent contenir n'importe quel caractère de « 0 » à « o », mais jamais de virgule.
+    const row = parseInt(f[3], 10), chars = f[4] || '';
+    if (!(row >= 0) || !chars) return null;
+    const pixels = Array.from(chars, c => Math.max(0, Math.min(255, Math.round((c.charCodeAt(0) - 48) * 255 / 63))));
+    return { freq, type: 'row', row, pixels };
+  }
+  if (f[2] === 'E') return { freq, type: 'end' };
+  return { freq, type: 'error', error: PIC_ERRORS[f[2]] ? f[2] : 'ERR' };
+}
+// PIC-END
+
+const picCanvas = document.getElementById('pic-canvas');
+
+function picStatus(text) { document.getElementById('pic-status').textContent = text; }
+
+function picButtons(busy) {
+  for (const id of ['pic-fast', 'pic-osd']) document.getElementById(id).disabled = busy;
+}
+
+function picDone(text) {
+  picPending = null;
+  picStatus(text);
+  picButtons(false);
+  idQuietUntil = performance.now() + 1200;
+  idUpdateButton();
+}
+
+// osd : pose longue (quelques secondes) pour lire l'OSD ; sinon photo instantanée.
+function picAsk(freq, osd) {
+  if (!writer) { idSay('Connecte d’abord le timer'); return; }
+  if (picPending || idPending) return;
+  picPending = { freq, at: performance.now(), w: 0, h: 0, rows: 0 };
+  picCanvas.getContext('2d').clearRect(0, 0, picCanvas.width, picCanvas.height);
+  picCanvas.dataset.freq = freq;
+  document.getElementById('pic-title').textContent = `${osd ? '🔤 OSD' : '⚡ Image'} · ${freq} MHz`;
+  picButtons(true);
+  document.getElementById('pic-view').hidden = false;
+  picStatus(osd ? 'Pose longue pour lire l’OSD… (quelques secondes)' : 'Photo instantanée…');
+  writer.write(`C5:PIC:${freq}${osd ? ',OSD' : ''}\n`).catch(() => {});
+  idUpdateButton();
+}
+
+function picOnLine(line) {
+  const r = picParse(line);
+  if (!r || !picPending || r.freq !== picPending.freq) return;
+  picPending.at = performance.now();
+  if (r.type === 'error') { picDone(PIC_ERRORS[r.error]); return; }
+  if (r.type === 'begin') {
+    picCanvas.width = r.w; picCanvas.height = r.h;
+    picPending.w = r.w; picPending.h = r.h;
+    picStatus('Réception de l’image…');
+  } else if (r.type === 'row' && r.row < picPending.h) {
+    const ctx2 = picCanvas.getContext('2d');
+    const img = ctx2.createImageData(picPending.w, 1);
+    for (let x = 0; x < picPending.w; x++) {
+      const v = r.pixels[x] ?? 0;
+      img.data.set([v, v, v, 255], x * 4);
+    }
+    ctx2.putImageData(img, 0, r.row);
+    picPending.rows++;
+  } else if (r.type === 'end') {
+    const lost = picPending.h - picPending.rows;
+    picDone(lost > 0 ? `Photo incomplète : ${lost} lignes perdues` : 'Photo reçue');
+  }
+}
+
+setInterval(() => {
+  if (picPending && performance.now() - picPending.at > 12000) picDone('Pas de réponse : le firmware du timer est-il à jour ?');
+}, 1000);
+document.getElementById('id-pic').addEventListener('click', () => { if (idSel !== null) picAsk(idSel, false); });
+document.getElementById('pic-fast').addEventListener('click', () => picAsk(+picCanvas.dataset.freq, false));
+document.getElementById('pic-osd').addEventListener('click', () => picAsk(+picCanvas.dataset.freq, true));
+document.getElementById('pic-close').addEventListener('click', () => {
+  document.getElementById('pic-view').hidden = true;
+  picPending = null;
+  idUpdateButton();
+});
 
 const ID_COLORS = { DJI: '#1d4ed8', HDZERO: '#7c3aed', ANALOG: '#c2410c', WAIT: '#374151' };
 

@@ -14,6 +14,12 @@
 //   C5:ID:<MHz>               identifie le signal à cette fréquence (C5MK avec l'ajout ../c5mk_ident/ seulement)
 //                             -> "ID,<MHz>,<ANALOG|HDZERO|DJI|NONE|OTHER|TOO_STRONG>,<votes>,<mesures>,<dBm>"
 //                             ou "ID,<MHz>,BUSY" (pilotes actifs) · "ID,<MHz>,ERR_FREQ" · "ID,<MHz>,NOREPLY"
+//   C5:PIC:<MHz>              photo instantanée du signal analogique à cette fréquence (même ajout au C5MK) : une seule
+//                             image vidéo, rien n'a le temps de bouger, mais peu fine (environ 0,5 s)
+//   C5:PIC:<MHz>,OSD          pose longue (environ 1 s) : l'OSD, immobile, ressort net ; ce qui bouge est flou
+//                             -> "PIC,<MHz>,B,<largeur>,<hauteur>", puis "PIC,<MHz>,R,<rangée>,<pixels>" (1 caractère
+//                             par pixel : '0' + gris/4), puis "PIC,<MHz>,E" ; ou "PIC,<MHz>,NONE" (pas de vidéo
+//                             analogique) · BUSY · ERR_FREQ · NOREPLY · ERR
 //   C5:RATE:<ms>              fenêtre de réduction, 5..200 ms (défaut 20)
 //   C5:STATUS?                dernier statut du C5 et compteurs
 //   C5:SYNC?                  dernière ligne de vérification « V,… » (voir ci-dessous)

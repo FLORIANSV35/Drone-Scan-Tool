@@ -52,6 +52,16 @@ public:
 
 extern DualSerial IO;
 
+// Il reste de la place pour n octets dans l'envoi Bluetooth (toujours vrai sans client).
+// Au-delà, NimBLE jette ce qui ne tient pas.
+bool bleUartRoom(size_t n);
+// La dernière commande lue venait du Bluetooth (et non de l'USB).
+bool bleUartLastInputBle();
+// Depuis loop() : relance l'envoi Bluetooth s'il reste des données en attente.
+void bleUartKick();
+// Écrit seulement en Bluetooth, pour les gros envois : l'USB (115200 bauds) les freinerait.
+void bleUartWrite(const uint8_t *buffer, size_t size);
+
 // Starts advertising the BLE UART service. Call once from setup(), after
 // IO.begin(). Safe to call even if the BLE stack ends up not being used
 // (e.g. nobody connects) — scan mode's own behaviour doesn't depend on it.

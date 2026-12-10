@@ -21,6 +21,20 @@ static volatile bool   s_streaming = false;   // au moins un slot allumé
 static volatile uint16_t s_idMhz = 0;      // fréquence demandée, 0 = aucune demande en cours
 static volatile uint32_t s_idSentAt = 0;
 #define ID_TIMEOUT_MS 1500
+// Photo d'un signal analogique (C5:PIC:) : le C5 prend la radio quelques secondes puis envoie
+// l'image par morceaux. Le S3 la garde en entier puis la transmet au rythme du Bluetooth ;
+// le balayage reste suspendu pendant ce temps.
+#define PIC_TIMEOUT_MS 8000
+#define PIC_MAX_W      240
+#define PIC_MAX_H      180
+#define PIC_CHUNK      80                  // pixels par ligne "d,<n>,…" du C5
+static volatile uint16_t s_picMhz = 0;     // photo attendue du C5, 0 = aucune
+static volatile uint32_t s_picSeenAt = 0;  // dernière nouvelle de cette photo
+static volatile bool     s_picReady = false; // image reçue, en cours d'envoi à l'appli
+static bool     s_picToBle = false;        // photo demandée en Bluetooth : envoyée là seulement
+static uint8_t  *s_picBuf = nullptr;       // 1 caractère par pixel, tel que reçu
+static uint16_t  s_picW = 0, s_picH = 0;
+static uint16_t  s_picSendMhz = 0, s_picStep = 0;  // 0 = en-tête, 1..H = rangées, H+1 = fin
 static uint16_t        s_pilots[C5_SLOTS] = {0};
 static char            s_status[C5_LINE_MAX] = "";  // dernière ligne "S,…" du C5
 static volatile bool   s_inScan = false;
@@ -82,7 +96,69 @@ static char              s_lastV[C5_LINE_MAX] = "V,0,00,0,0,0,0,0,0,0,0";
 static void verifyTick(uint32_t now);
 static void enqueue(const char *s);
 
+// v,<MHz>,B,<l>,<h> (début) · v,<MHz>,E (fin) · v,<MHz>,NONE (pas de vidéo analogique)
+static void picOnHeader(const char *payload) {
+  uint16_t mhz = (uint16_t)atoi(payload + 2);
+  const char *p = strchr(payload + 2, ',');
+  if (!p || !mhz || mhz != s_picMhz) return;
+  p++;
+  int w = 0, h = 0;
+  if (sscanf(p, "B,%d,%d", &w, &h) == 2 && w > 0 && h > 0 && w <= PIC_MAX_W && h <= PIC_MAX_H) {
+    memset(s_picBuf, '0', (size_t)w * h);    // un morceau perdu reste noir
+    s_picW = (uint16_t)w; s_picH = (uint16_t)h;
+    s_picSeenAt = millis();
+  } else if (*p == 'E' && s_picW) {
+    s_picSendMhz = mhz; s_picStep = 0;
+    s_picReady = true;                       // avant de libérer s_picMhz : le balayage reste suspendu
+    s_picMhz = 0;
+  } else {
+    char line[24]; snprintf(line, sizeof(line), "PIC,%u,NONE\n", (unsigned)mhz);
+    s_picMhz = 0;
+    enqueue(line);
+  }
+}
+
+// d,<n>,<pixels> : le morceau n commence au pixel 80 n
+static void picOnData(const char *payload) {
+  if (!s_picMhz || !s_picW) return;
+  const char *data = strchr(payload + 2, ',');
+  if (!data) return;
+  data++;
+  size_t at = (size_t)atoi(payload + 2) * PIC_CHUNK, len = strlen(data);
+  if (len > PIC_CHUNK || at + len > (size_t)s_picW * s_picH) return;
+  memcpy(s_picBuf + at, data, len);
+  s_picSeenAt = millis();
+}
+
+// Depuis loop() : "PIC,<MHz>,B,<l>,<h>", une ligne "PIC,<MHz>,R,<rangée>,<pixels>" par rangée,
+// puis "PIC,<MHz>,E". On n'écrit que s'il reste de la place en Bluetooth (sinon la ligne se perd).
+static void picPoll() {
+  bleUartKick();                  // sinon l'image reste parfois coincée en route, fin comprise
+  if (!s_picReady) return;
+  char line[PIC_MAX_W + 40];
+  for (int budget = 0; budget < 4 && s_picReady; budget++) {
+    if (!bleUartRoom(sizeof(line))) return;
+    int n;
+    if (s_picStep == 0) {
+      n = snprintf(line, sizeof(line), "PIC,%u,B,%u,%u\n", (unsigned)s_picSendMhz, (unsigned)s_picW, (unsigned)s_picH);
+    } else if (s_picStep <= s_picH) {
+      n = snprintf(line, sizeof(line), "PIC,%u,R,%u,", (unsigned)s_picSendMhz, (unsigned)(s_picStep - 1));
+      memcpy(line + n, s_picBuf + (size_t)(s_picStep - 1) * s_picW, s_picW);
+      n += s_picW;
+      line[n++] = '\n';
+    } else {
+      n = snprintf(line, sizeof(line), "PIC,%u,E\n", (unsigned)s_picSendMhz);
+      s_picReady = false;
+    }
+    if (s_picToBle) bleUartWrite((const uint8_t *)line, (size_t)n);
+    else IO.write((const uint8_t *)line, (size_t)n);
+    s_picStep++;
+  }
+}
+
 static void onLine(const char *payload, void *) {
+  if (payload[0] == 'v' && payload[1] == ',') { picOnHeader(payload); return; }
+  if (payload[0] == 'd' && payload[1] == ',') { picOnData(payload); return; }
   if (payload[0] == 'i' && payload[1] == ',') {          // i,<MHz>,<type>,<votes>,<mesures>,<dBm>
     char line[C5_LINE_MAX];
     snprintf(line, sizeof(line), "ID,%s\n", payload + 2);
@@ -179,6 +255,13 @@ static void swStep(uint32_t now) {
     s_idMhz = 0;
     enqueue(line);
   }
+  if (s_picMhz) {
+    if (millis() - s_picSeenAt <= PIC_TIMEOUT_MS) { s_swState = SW_IDLE; return; }
+    char line[24]; snprintf(line, sizeof(line), "PIC,%u,NOREPLY\n", (unsigned)s_picMhz);
+    s_picMhz = 0;
+    enqueue(line);
+  }
+  if (s_picReady) { s_swState = SW_IDLE; return; }   // le Bluetooth est occupé par l'image
   if (s_streaming || s_swN == 0) { s_swState = SW_IDLE; s_swIdx = 0; return; }
   switch (s_swState) {
     case SW_IDLE:
@@ -361,6 +444,7 @@ void c5LinkPoll() {
   C5Item it;
   while (xQueueReceive(s_q, &it, 0) == pdTRUE) IO.print(it.s);
   lapPollJobs();
+  picPoll();
 }
 
 // ── Commandes LAP:… (détection des passages côté S3) ─────────────────
@@ -492,10 +576,22 @@ bool c5LinkHandleCommand(const char *cmd) {
   } else if (strncmp(c, "ID:", 3) == 0) {
     long f = atol(c + 3);
     if (f < 5180 || f > 5917) IO.printf("ID,%ld,ERR_FREQ\n", f);
-    else if (s_streaming || s_idMhz) IO.printf("ID,%ld,BUSY\n", f);   // le chrono a la priorité
+    else if (s_streaming || s_idMhz || s_picMhz || s_picReady) IO.printf("ID,%ld,BUSY\n", f);   // le chrono a la priorité
     else {
       s_idSentAt = millis(); s_idMhz = (uint16_t)f;
       char p[16]; snprintf(p, sizeof(p), "I,%ld", f); sendLine(p);
+    }
+  } else if (strncmp(c, "PIC:", 4) == 0) {
+    long f = atol(c + 4);
+    const bool longExposure = strstr(c + 4, ",OSD") != nullptr;   // pose longue, pour lire l'OSD
+    if (!s_picBuf) s_picBuf = (uint8_t *)ps_malloc(PIC_MAX_W * PIC_MAX_H);
+    if (f < 5180 || f > 5917) IO.printf("PIC,%ld,ERR_FREQ\n", f);
+    else if (s_streaming || s_idMhz || s_picMhz || s_picReady) IO.printf("PIC,%ld,BUSY\n", f);
+    else if (!s_picBuf) IO.printf("PIC,%ld,ERR\n", f);
+    else {
+      s_picToBle = bleUartLastInputBle();
+      s_picW = 0; s_picSeenAt = millis(); s_picMhz = (uint16_t)f;
+      char p[16]; snprintf(p, sizeof(p), "%c,%ld", longExposure ? 'W' : 'V', f); sendLine(p);
     }
   } else if (strncmp(c, "GAIN:", 5) == 0) {
     char p[24]; snprintf(p, sizeof(p), "G,%d", atoi(c + 5)); sendLine(p);
