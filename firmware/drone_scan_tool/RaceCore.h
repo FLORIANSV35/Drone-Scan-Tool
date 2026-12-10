@@ -159,6 +159,20 @@ inline void rcOsdEnd(char *out, size_t cap, const char *track, unsigned raceNum,
   else snprintf(out, cap, "%s  FIN", a);
 }
 
+// ── Canal VTx envoyé par la radio ─────────────────────────────────────────────
+// Table standard à 48 canaux (bandes A, B, E, F, R, L), celle des radios ELRS. 0 = bande non gérée (L).
+inline uint16_t rcVtxFreq(unsigned idx) {
+  static const uint16_t t[5][8] = {
+    {5865, 5845, 5825, 5805, 5785, 5765, 5745, 5725},   // A
+    {5733, 5752, 5771, 5790, 5809, 5828, 5847, 5866},   // B
+    {5705, 5685, 5665, 5645, 5885, 5905, 5925, 5945},   // E
+    {5740, 5760, 5780, 5800, 5820, 5840, 5860, 5880},   // F
+    {5658, 5695, 5732, 5769, 5806, 5843, 5880, 5917},   // R
+  };
+  return idx < 40 ? t[idx / 8][idx % 8] : 0;
+}
+inline void rcOsdChannel(char *out, size_t cap, unsigned idx) { snprintf(out, cap, "TIMER SET TO %c%u", "ABEFRL"[(idx / 8) % 6], idx % 8 + 1); }
+
 // ── Résultat d'une course, gardé dans la flash (les 2 dernières) ─────────────
 // Les passages bruts suffisent à tout recalculer (règles, temps minimums, passages retirés) : on ne stocke que ça
 // et la configuration de la course. Format fixe, relu tel quel (même firmware).

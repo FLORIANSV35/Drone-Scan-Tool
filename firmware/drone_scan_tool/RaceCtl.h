@@ -4,9 +4,10 @@
 //
 // Réglages (envoyés par l'appli, mémorisés en flash) :
 //   RACE:N:<n>                                         nombre de pilotes affichés (1..8)
-//   RACE:PILOT:<slot>|<MHz>|<entry>|<exit>|<osd 0/1>|<nom>|<bind phrase>
+//   RACE:PILOT:<slot>|<MHz>|<entry>|<exit>|<options>|<nom>|<bind phrase>     options : +1 OSD, +2 ne pas suivre
+//                                                      le canal de la radio
 //   RACE:SET:<mode 0/1>|<tours>|<min hole shot ms>|<min tour ms>|<track>
-//   RACE:AUTO:<0|1>                                    1 = le S3 gère les courses seul (DVR Rec, pilotes actifs au démarrage)
+//   RACE:AUTO:<0|1>                                    ignoré : le S3 gère toujours les courses seul
 //   RACE:TIME:<secondes Unix>                          horodatage des résultats
 // Course :
 //   RACE:START / RACE:STOP                             départ (délai 1..5 s, OSD « RACE n », « GO ») / arrêt
@@ -31,3 +32,5 @@ void raceNoteSpan(float db);
 void raceNoteNoise(uint8_t slot, int valueX10);
 // Interrupteur « DVR Rec » reçu du radio.
 void raceOnDvr(bool on);
+// Canal VTx (index 0..47) reçu du radio : le pilote de cette radio change de fréquence, et ses lunettes le confirment.
+void raceOnVtx(uint8_t index);

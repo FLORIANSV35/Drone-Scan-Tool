@@ -143,13 +143,14 @@ The S3 has a single Wi-Fi radio: the drone-beacon sniffer listens on channel 6 a
 With the built-in backpack the S3 can run a whole race by itself (`RaceCore.h` = the rules, `RaceCtl.cpp` = the controller; the rules have a host test: `g++ -std=c++11 -Wall -I firmware/drone_scan_tool firmware/tests/racecore_test.cpp -o /tmp/racetest && /tmp/racetest`). The web app sends the configuration once and the S3 keeps it in flash: pilots (name, frequency, bind phrase, Entry/Exit, OSD on/off), the race settings of the active track (practice/race, laps, minimum hole-shot time, minimum lap time, track name). Then:
 
 - **Start**: the radio's DVR *Rec* switch (`BP,DVR`) or `RACE:START`. The S3 shows `<TRACK>  RACE n` on every OSD with a 5 s countdown, waits a random 1–5 s, anchors the race's zero on the "GO" (OSD `GO`, optional buzzer on `PIN_BUZZER` in `config.h`) and starts the detection engine at that instant. DVR off or `RACE:STOP` ends it.
+- **Channel**: when the pilot changes VTx channel on the radio, the S3 moves that pilot to the new frequency and confirms it on their OSD (`TIMER SET TO R3`). It only hears the radio while pilots are active (they are after power-on, and on the Laptimer tab).
 - **Rules**: the first pass after the minimum hole-shot time is the *hole shot*; each later pass at least *minimum lap time* after the last counted one ends a lap; in Race mode the race ends when a pilot has done the number of laps (OSD, ranking). Each pass is announced on that pilot's OSD (`HOLE SHOT 2.51`, `TOUR 3  2.51`, then `RACE n  MEILLEUR x.xx`).
 - **Memory**: the raw passes of the **last 2 races** are kept in flash (`RACE:RESULTS?`), so the app can fetch them later; it recomputes everything from them.
 
 | Command (app → S3) | Meaning |
 |---|---|
 | `RACE:N:<n>` | number of pilots |
-| `RACE:PILOT:<slot>\|<MHz>\|<entry>\|<exit>\|<osd 0/1>\|<name>\|<bind phrase>` | one pilot |
+| `RACE:PILOT:<slot>\|<MHz>\|<entry>\|<exit>\|<options>\|<name>\|<bind phrase>` | one pilot; options: +1 OSD on, +2 don't follow the radio's channel |
 | `RACE:SET:<0 practice/1 race>\|<laps>\|<min hole shot ms>\|<min lap ms>\|<track>` | race settings |
 | `RACE:AUTO:<0/1>` | ignored: the S3 always starts/stops on the DVR switch by itself |
 | `RACE:TIME:<unix s>` | clock, to date the stored races |

@@ -175,6 +175,11 @@ static bool toPilot(const IbpCmd &c, uint8_t uid[6]) {
   return ok;
 }
 
+bool ibpIsRadioPhrase(const char *phrase) {
+  uint8_t uid[6]; phraseToUid(phrase, uid);
+  return memcmp(uid, s_group, 6) == 0;
+}
+
 static void handleRadioPacket(mspPacket_t &p) {
   if (millis() < s_bindUntil) {
     if (p.function == MSP_ELRS_BIND && p.payloadSize >= 6) {
@@ -190,6 +195,7 @@ static void handleRadioPacket(mspPacket_t &p) {
     raceOnDvr(p.payload[0] != 0);          // le S3 lance / arrête la course si elle est autonome
   }
   else if (p.function == MSP_SET_VTX_CONFIG) {
+    if (p.payloadSize >= 1 && p.payload[0] < 48) raceOnVtx(p.payload[0]);
     char hex[33]; int n = p.payloadSize > 16 ? 16 : p.payloadSize;
     for (int i = 0; i < n; i++) snprintf(hex + i * 2, 3, "%02X", p.payload[i]);
     hex[n * 2] = 0;

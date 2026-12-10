@@ -33,3 +33,5 @@ bool ibpOsdAvailable();
 // Envoie un texte à l'OSD des lunettes d'un pilote (même texte que LAPTIMER:OSD, déjà nettoyé : majuscules, lignes
 // séparées par '~'). Sans accusé de réception imprimé. Utilisable depuis n'importe quelle tâche.
 void ibpQueueOsd(const char *phrase, const char *text);
+// true si cette bind phrase est celle de la radio que le timer écoute.
+bool ibpIsRadioPhrase(const char *phrase);

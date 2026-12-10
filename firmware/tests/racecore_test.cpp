@@ -85,6 +85,12 @@ int main() {
   printf("taille d'un enregistrement : %u octets\n", (unsigned)sizeof(RcRecord));
   assert(sizeof(RcRecord) < 2600);
 
+  // 8) Canal envoyé par la radio : fréquence et message des lunettes
+  assert(rcVtxFreq(0) == 5865 && rcVtxFreq(8) == 5733 && rcVtxFreq(16) == 5705 && rcVtxFreq(24) == 5740);
+  assert(rcVtxFreq(32) == 5658 && rcVtxFreq(34) == 5732 && rcVtxFreq(39) == 5917 && rcVtxFreq(40) == 0);
+  rcOsdChannel(s, sizeof(s), 34);                           assert(strcmp(s, "TIMER SET TO R3") == 0);
+  rcOsdChannel(s, sizeof(s), 0);                            assert(strcmp(s, "TIMER SET TO A1") == 0);
+
   printf("racecore_test OK\n");
   return 0;
 }

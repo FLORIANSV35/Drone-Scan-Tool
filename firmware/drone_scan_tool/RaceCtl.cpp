@@ -14,6 +14,10 @@
 #define RC_STAGE_MIN_MS 1000
 #define RC_STAGE_SPAN_MS 4000        // délai de départ aléatoire : 1 à 5 s
 #define RC_COUNTDOWN_S 5             // décompte silencieux sur l'OSD, avant le délai aléatoire
+#define RC_PILOT_OSD 1               // options d'un pilote : OSD activé
+#define RC_PILOT_NO_FOLLOW 2         //                       ne pas suivre le canal envoyé par la radio
+#define RC_VTX_OSD_DELAY_MS 1000     // « TIMER SET TO … » : laisse les lunettes changer de canal
+#define RC_BOOT_PILOTS_MS 3000       // sans appli, les pilotes sont activés après l'allumage
 #define RC_OSD_CLEAR_MS 3000
 #define RC_SAVE_DELAY_MS 2000
 
@@ -30,7 +34,7 @@ struct RcCfg {
 };
 
 enum RcState : uint8_t { ST_IDLE = 0, ST_STAGING = 1, ST_RUNNING = 2 };
-enum RcMsgKind : uint8_t { M_PASS, M_DVR_ON, M_DVR_OFF, M_START, M_STOP };
+enum RcMsgKind : uint8_t { M_PASS, M_DVR_ON, M_DVR_OFF, M_START, M_STOP, M_VTX };
 struct RcMsg { uint8_t kind; uint8_t slot; uint32_t v; };
 struct RcLine { char s[160]; };
 
@@ -43,6 +47,9 @@ static volatile RcState s_state = ST_IDLE;
 static uint32_t s_goAt = 0, s_t0 = 0, s_startMs = 0;
 static uint32_t s_countEndAt = 0;
 static int s_countShown = -1;
+static uint32_t s_vtxOsdAt[RC_SLOTS] = {0};
+static uint8_t s_vtxIdx[RC_SLOTS] = {0};
+static uint32_t s_bootPilotsAt = 0;
 static uint32_t s_clearAt[RC_SLOTS] = {0};
 static bool     s_dirty = false; static uint32_t s_dirtyAt = 0;
 static uint32_t s_epochBase = 0, s_epochAtMs = 0;
@@ -75,7 +82,7 @@ static void cfgDirty() { s_dirty = true; s_dirtyAt = millis(); }   // enregistr�
 static void osdTo(uint8_t slot, const char *text, bool keep) {
   if (slot >= RC_SLOTS || !ibpOsdAvailable()) return;
   RcPilotCfg pc; xSemaphoreTake(s_mtx, portMAX_DELAY); pc = s_cfg.pilots[slot]; xSemaphoreGive(s_mtx);
-  if (!pc.osd || !pc.phrase[0]) return;
+  if (!(pc.osd & RC_PILOT_OSD) || !pc.phrase[0]) return;
   char safe[200]; rcSanitize(text, safe, sizeof(safe));
   ibpQueueOsd(pc.phrase, safe);
   s_clearAt[slot] = keep ? 0 : millis() + RC_OSD_CLEAR_MS;
@@ -89,10 +96,8 @@ static void trackAnnounce(char *buf, size_t cap) {
   rcOsdAnnounce(buf, cap, s_cfg.s.track, s_cfg.raceNum);
 }
 
-static void startRace() {
-  if (s_state != ST_IDLE) { out("RC,A,ERR,BUSY\n"); return; }
-  if (!c5LapAvailable()) { out("RC,A,ERR,NO_ENGINE\n"); return; }
-  // Pilotes : ceux de la configuration. Si la liste n'est pas déjà active, on l'active (le S3 est alors autonome).
+// Met le C5 sur les fréquences de la configuration. false si aucun pilote n'en a une.
+static bool applyConfigPilots() {
   uint16_t f[RC_SLOTS] = {0}; bool any = false;
   xSemaphoreTake(s_mtx, portMAX_DELAY);
   for (int i = 0; i < s_cfg.nPilots && i < RC_SLOTS; i++) {
@@ -100,11 +105,38 @@ static void startRace() {
     if (fr >= RC_PASS_MIN_C5 && fr <= RC_PASS_MAX_C5) { f[i] = fr; any = true; }
   }
   xSemaphoreGive(s_mtx);
-  if (!c5LinkPilotsActive()) {
-    if (!any) { out("RC,A,ERR,NO_PILOTS\n"); return; }
-    c5ApplyPilots(f);
-    for (int i = 0; i < RC_SLOTS; i++) c5LapSetFixedFloor((uint8_t)i, s_cfg.noiseX10[i] ? s_cfg.noiseX10[i] / 10.0f : 0.0f);   // changer les fréquences a remis le bruit à zéro
+  if (!any) return false;
+  c5ApplyPilots(f);
+  for (int i = 0; i < RC_SLOTS; i++) c5LapSetFixedFloor((uint8_t)i, s_cfg.noiseX10[i] ? s_cfg.noiseX10[i] / 10.0f : 0.0f);   // changer les fréquences a remis le bruit à zéro
+  return true;
+}
+
+// La radio a changé de canal : le pilote qui a sa bind phrase (sinon l'unique pilote) change de fréquence.
+static void onVtx(uint8_t idx) {
+  uint16_t freq = rcVtxFreq(idx);
+  if (freq < RC_PASS_MIN_C5 || freq > RC_PASS_MAX_C5) return;
+  uint8_t targets = 0; bool changed = false;
+  xSemaphoreTake(s_mtx, portMAX_DELAY);
+  for (int i = 0; i < s_cfg.nPilots && i < RC_SLOTS; i++) {
+    const RcPilotCfg &pc = s_cfg.pilots[i];
+    if (!(pc.osd & RC_PILOT_NO_FOLLOW) && pc.phrase[0] && ibpIsRadioPhrase(pc.phrase)) targets |= 1 << i;
   }
+  if (!targets && s_cfg.nPilots == 1 && !(s_cfg.pilots[0].osd & RC_PILOT_NO_FOLLOW)) targets = 1;
+  for (int i = 0; i < RC_SLOTS; i++)
+    if ((targets & (1 << i)) && s_cfg.pilots[i].freq != freq) { s_cfg.pilots[i].freq = freq; changed = true; }
+  if (changed) cfgDirty();
+  xSemaphoreGive(s_mtx);
+  if (changed && c5LinkPilotsActive()) applyConfigPilots();
+  if (!changed && s_state != ST_IDLE) return;   // simple rappel pendant une course : on ne couvre pas son OSD
+  for (int i = 0; i < RC_SLOTS; i++)
+    if (targets & (1 << i)) { s_vtxIdx[i] = idx; s_vtxOsdAt[i] = millis() + RC_VTX_OSD_DELAY_MS; }
+}
+
+static void startRace() {
+  if (s_state != ST_IDLE) { out("RC,A,ERR,BUSY\n"); return; }
+  if (!c5LapAvailable()) { out("RC,A,ERR,NO_ENGINE\n"); return; }
+  // Pilotes : ceux de la configuration. Si la liste n'est pas déjà active, on l'active.
+  if (!c5LinkPilotsActive() && !applyConfigPilots()) { out("RC,A,ERR,NO_PILOTS\n"); return; }
   uint32_t last = 0;
   for (int w = 0; w < 100 && !c5LapClock(&last); w++) vTaskDelay(pdMS_TO_TICKS(20));   // attend le flux du C5
   if (!c5LapClock(&last)) { out("RC,A,ERR,NO_SIGNAL\n"); return; }
@@ -207,6 +239,7 @@ static void raceTask(void *) {
       switch (m.kind) {
         case M_PASS: onPass(m.slot, m.v); break;
         case M_START: startRace(); break;
+        case M_VTX: onVtx((uint8_t)m.v); break;
         case M_STOP: if (s_state != ST_IDLE) finishRace(false); break;
         case M_DVR_ON:  if (s_cfg.autoMode) startRace(); break;
         case M_DVR_OFF: if (s_cfg.autoMode && s_state != ST_IDLE) finishRace(false); break;
@@ -217,7 +250,17 @@ static void raceTask(void *) {
     if (s_state == ST_STAGING && (int32_t)(now - s_goAt) >= 0) goRace();
     for (uint8_t i = 0; i < RC_SLOTS; i++)
       if (s_clearAt[i] && (int32_t)(now - s_clearAt[i]) >= 0) { s_clearAt[i] = 0; osdTo(i, "", true); }
+    for (uint8_t i = 0; i < RC_SLOTS; i++)
+      if (s_vtxOsdAt[i] && (int32_t)(now - s_vtxOsdAt[i]) >= 0) {
+        s_vtxOsdAt[i] = 0;
+        char o[32]; rcOsdChannel(o, sizeof(o), s_vtxIdx[i]); osdTo(i, o, false);
+      }
     if (s_dirty && now - s_dirtyAt > RC_SAVE_DELAY_MS) cfgSaveNow();
+    // Sans appli : les pilotes doivent être actifs, sinon la radio du timer n'écoute pas l'interrupteur DVR.
+    if (s_bootPilotsAt && (int32_t)(now - s_bootPilotsAt) >= 0) {
+      s_bootPilotsAt = 0;
+      if (!c5LinkPilotsActive()) applyConfigPilots();
+    }
   }
 }
 
@@ -237,6 +280,7 @@ void raceBegin() {
   for (uint8_t i = 0; i < RC_SLOTS; i++)           // les slots non utilisés ne détectent rien (Entry 101, comme l'appli)
     c5LapSetThresholds(i, i < s_cfg.nPilots ? s_cfg.pilots[i].entry : 101, i < s_cfg.nPilots ? s_cfg.pilots[i].exit : 100);
   c5LinkSetPassListener(onPassCb);
+  s_bootPilotsAt = millis() + RC_BOOT_PILOTS_MS;     // laisse le C5 démarrer
   xTaskCreatePinnedToCore(raceTask, "racectl", 8192, nullptr, 2, nullptr, 1);
 }
 
@@ -266,6 +310,7 @@ void raceNoteNoise(uint8_t slot, int v) {
   if (s_cfg.noiseX10[slot] != (uint16_t)v) { s_cfg.noiseX10[slot] = (uint16_t)v; cfgDirty(); }
   xSemaphoreGive(s_mtx);
 }
+void raceOnVtx(uint8_t index) { RcMsg m = { M_VTX, 0, index }; if (s_q) xQueueSend(s_q, &m, 0); }
 void raceOnDvr(bool on) { RcMsg m = { (uint8_t)(on ? M_DVR_ON : M_DVR_OFF), 0, 0 }; if (s_q) xQueueSend(s_q, &m, 0); }
 
 // ── sorties vers l'appli ─────────────────────────────────────────────
@@ -328,6 +373,7 @@ static void copyField(char *dst, size_t cap, const char *p) {
 bool raceHandleCommand(const char *cmd) {
   if (strncmp(cmd, "RACE:", 5) != 0) return false;
   const char *c = cmd + 5;
+  s_bootPilotsAt = 0;   // l'appli est là : c'est elle qui choisit entre pilotes et balayage
   if (strncmp(c, "N:", 2) == 0) {
     int n = atoi(c + 2); if (n < 1) n = 1; if (n > RC_SLOTS) n = RC_SLOTS;
     xSemaphoreTake(s_mtx, portMAX_DELAY); if (s_cfg.nPilots != n) { s_cfg.nPilots = (uint8_t)n; cfgDirty(); } xSemaphoreGive(s_mtx);
@@ -340,7 +386,7 @@ bool raceHandleCommand(const char *cmd) {
     if (f) { pc.freq = (uint16_t)atoi(f); f = nextField(f); }
     if (f) { pc.entry = (uint8_t)atoi(f); f = nextField(f); }
     if (f) { pc.exit = (uint8_t)atoi(f); f = nextField(f); }
-    if (f) { pc.osd = atoi(f) ? 1 : 0; f = nextField(f); }
+    if (f) { pc.osd = (uint8_t)atoi(f); f = nextField(f); }
     if (f) { copyField(pc.name, sizeof(pc.name), f); f = nextField(f); }
     if (f) copyField(pc.phrase, sizeof(pc.phrase), f); else pc.phrase[0] = 0;
     xSemaphoreTake(s_mtx, portMAX_DELAY); s_cfg.pilots[slot] = pc; cfgDirty(); xSemaphoreGive(s_mtx);

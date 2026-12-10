@@ -5452,8 +5452,16 @@ document.getElementById('btn-flash-start').addEventListener('click', async () =>
     });
     ltSaveLastSettings();
     window.ltSyncC5IfActive();
+    targets.forEach(p => ltAnnounceChannel(p, idx));   // avec le backpack intégré, c'est le S3 qui l'envoie
     setStatus('connected', `Canal ${vtxIndexLabel(idx)} reçu du radio : ${targets.map(p => p.name).join(', ')}`);
   };
+
+  // « TIMER SET TO R3 » dans les lunettes du pilote, 1 s après (le temps qu'elles changent de canal).
+  // force : envoyé par l'appli même si le S3 s'occupe de l'OSD (changement fait ici, le S3 ne l'annonce pas).
+  function ltAnnounceChannel(p, idx, force) {
+    clearTimeout(p.chOsdTimer);
+    p.chOsdTimer = setTimeout(() => ltSendOSD(p, `TIMER SET TO ${vtxIndexLabel(idx)}`, { force }), 1000);
+  }
 
   // Pousse le canal choisi pour ce pilote dans ses lunettes, via le backpack
   // (seulement si le backpack est connecté et que le pilote a sa bind phrase).
@@ -5462,6 +5470,7 @@ document.getElementById('btn-flash-start').addEventListener('click', async () =>
     const idx = ltChannelIndex(p.channel);
     if (idx < 0) return;
     const ok = await bpSendVtxIndex(p.bindPhrase, idx);
+    if (ok) ltAnnounceChannel(p, idx, true);
     setStatus(ok ? 'connected' : 'error', ok ? `Canal ${vtxIndexLabel(idx)} envoyé aux lunettes de ${p.name}` : 'Envoi du canal impossible');
   }
 
@@ -6394,8 +6403,9 @@ document.getElementById('btn-flash-start').addEventListener('click', async () =>
     for (let i = 0; i < 8; i++) {
       const p = ltPilots[i], shown = !!p && i < ltPilotCount;
       const f = shown && p.channel >= 5180 && p.channel <= 5917 ? p.channel : 0;
+      const opts = (shown && p.osdOn !== false ? 1 : 0) + (shown && p.chRecvOn === false ? 2 : 0);   // OSD, ne pas suivre la radio
       ltEspSend(`RACE:PILOT:${i}|${f}|${shown ? Math.round(p.entry) : 101}|${shown ? Math.round(p.exit) : 100}|` +
-                `${shown && p.osdOn !== false ? 1 : 0}|${shown ? ltS3Clean(p.name).slice(0, 24) : ''}|${shown ? ltS3Clean(p.bindPhrase).slice(0, 64) : ''}`);
+                `${opts}|${shown ? ltS3Clean(p.name).slice(0, 24) : ''}|${shown ? ltS3Clean(p.bindPhrase).slice(0, 64) : ''}`);
     }
     ltEspSend(`RACE:SET:${S.mode === 'race' ? 1 : 0}|${ltLapsToWin()}|${Math.round(ltMinHoleshotMs())}|${Math.round(ltMinLapMs())}|` +
               ltS3Clean(act ? act.track.name : '').slice(0, 24));
