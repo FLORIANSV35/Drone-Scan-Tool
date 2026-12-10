@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Type d'un signal 5,8 GHz (analogique / HDZero / DJI) à partir de son rythme dans le temps.
+// C pur, sans dépendance ESP-IDF : testé sur PC (../tests/c5_rhythm_test.c).
+//
+// Entrées : l'enveloppe (puissance moyenne toutes les ~25 µs pendant ~40 ms), la variation d'amplitude échantillon
+// par échantillon, le niveau reçu et le nombre de lignes vidéo analogiques trouvées par le démodulateur.
+// Règles :
+//   1. rien au-dessus de RHY_MIN_DBM                                   → pas de signal
+//   2. des lignes vidéo trouvées                                       → analogique
+//   3. un motif émission/silence qui se répète toutes les 2,5 ms       → DJI (trame TDD)
+//   4. émission continue, amplitude qui varie comme du bruit (OFDM)    → HDZero probable
+//   5. émission continue, amplitude constante (FM)                     → analogique probable (synchro non trouvée)
+//   6. sinon (salves sans rythme : Wi-Fi…)                             → autre
+// La trame de 2,5 ms du DJI est une mesure publiée par FPVDesktopWiFiReceiver / fpvDROID (aucun code repris).
+#pragma once
+#include <stdbool.h>
+#include <stdint.h>
+
+#define RHY_MIN_DBM        (-80)   // en dessous : bruit seul (mesuré vers -95 sans émetteur)
+#define RHY_LEVEL_UNKNOWN  (-127)  // le récepteur n'a pas d'estimation (salves) : on juge sur l'enveloppe
+#define RHY_MIN_HI         16      // sans niveau : il faut des salves nettes et au moins cette hauteur (bruit : jusqu'à 12)
+#define RHY_MIN_LINES      10      // lignes vidéo par seconde (analogique mesuré : 34 à 38 ; HDZero : 0)
+#define RHY_TDD_LO_US      2350
+#define RHY_TDD_HI_US      2650
+#define RHY_TDD_MIN_CORR   50      // % : le motif doit se répéter nettement
+#define RHY_DJI_LO_US      2440    // période mesurée sur un DJI réel (race et auto) : 2453 à 2461
+#define RHY_DJI_HI_US      2475
+#define RHY_DJI_MIN_CORR   20      // % : à cette période précise, un motif flou suffit (mode auto : 24 à 67)
+#define RHY_CONT_DUTY      95      // % du temps en émission pour dire « continu »
+#define RHY_OFDM_CV        70      // % : écart-type / moyenne de la puissance (bruit gaussien ≈ 100, FM ≈ 0..40)
+#define RHY_FM_CV          55
+#define RHY_OFDM_MAX_CV    175     // % : au-delà, ce sont des pics isolés, pas de l'OFDM (HDZero mesuré : 79 à 157)
+#define RHY_MAX_CLIP       30      // % d'échantillons saturés au-delà duquel l'amplitude ne veut plus rien dire
+
+typedef struct {
+    unsigned lo, hi;          // niveaux bas (5 %) et haut (95 %) de l'enveloppe
+    bool     bursty;          // de vrais silences (au moins 6 dB entre bas et haut)
+    unsigned duty_pct;        // part du temps en émission
+    unsigned period_us;       // période du motif (0 : aucune entre 1 et 4 ms)
+    unsigned corr_pct;        // netteté de la répétition
+} rhythm_t;
+
+typedef enum { SIG_NONE, SIG_ANALOG, SIG_ANALOG_WEAK, SIG_HDZERO, SIG_DJI, SIG_OTHER, SIG_TOO_STRONG } sig_kind_t;
+
+static inline rhythm_t rhythm_measure(const uint8_t *env, unsigned n, unsigned dt_ns)
+{
+    rhythm_t r = {0, 0, false, 100, 0, 0};
+    if (!n || !dt_ns) return r;
+    unsigned hist[256] = {0};
+    for (unsigned i = 0; i < n; i++) hist[env[i]]++;
+    unsigned seen = 0, v = 0;
+    for (; v < 255 && (seen += hist[v]) * 20u < n; v++) {}
+    r.lo = v;
+    seen = 0;
+    for (v = 0; v < 255 && (seen += hist[v]) * 20u < n * 19u; v++) {}
+    r.hi = v;
+    r.bursty = r.hi >= 4u * r.lo + 4u;
+    if (!r.bursty) return r;
+    const unsigned thr = (r.lo + r.hi) / 2u;
+    unsigned on = 0;
+    for (unsigned i = 0; i < n; i++) on += env[i] > thr;
+    r.duty_pct = on * 100u / n;
+    const float m = (float)on / (float)n, var = m * (1.0f - m);
+    if (var <= 0.001f) return r;
+    unsigned lag_lo = 1000000u / dt_ns, lag_hi = 4000000u / dt_ns;
+    if (lag_hi >= n / 2u) lag_hi = n / 2u;
+    // Autocorrélation du motif ; on garde le plus court décalage qui fait presque aussi bien que le meilleur.
+    float best = 0.0f;
+    for (int pass = 0; pass < 2; pass++) {
+        for (unsigned lag = lag_lo; lag <= lag_hi; lag++) {
+            unsigned both = 0;
+            for (unsigned i = 0; i + lag < n; i++) both += (env[i] > thr) && (env[i + lag] > thr);
+            const float c = ((float)both / (float)(n - lag) - m * m) / var;
+            if (pass == 0) { if (c > best) best = c; continue; }
+            if (c >= 0.92f * best) {
+                // remonte jusqu'au sommet local
+                float top = c; unsigned at = lag;
+                for (unsigned l2 = lag + 1; l2 <= lag_hi; l2++) {
+                    unsigned b2 = 0;
+                    for (unsigned i = 0; i + l2 < n; i++) b2 += (env[i] > thr) && (env[i + l2] > thr);
+                    const float c2 = ((float)b2 / (float)(n - l2) - m * m) / var;
+                    if (c2 <= top) break;
+                    top = c2; at = l2;
+                }
+                r.period_us = (unsigned)(((uint64_t)at * dt_ns + 500u) / 1000u);
+                r.corr_pct = top > 0.0f ? (unsigned)(top * 100.0f + 0.5f) : 0u;
+                return r;
+            }
+        }
+        if (best < 0.2f) break;
+    }
+    return r;
+}
+
+// cv_pct : écart-type / moyenne de la puissance, en % ; clip_pct : % d'échantillons saturés.
+static inline sig_kind_t sig_classify(const rhythm_t *r, int level_dbm, unsigned video_lines,
+                                      unsigned cv_pct, unsigned clip_pct)
+{
+    const bool tdd = (r->period_us >= RHY_TDD_LO_US && r->period_us <= RHY_TDD_HI_US && r->corr_pct >= RHY_TDD_MIN_CORR)
+                  || (r->period_us >= RHY_DJI_LO_US && r->period_us <= RHY_DJI_HI_US && r->corr_pct >= RHY_DJI_MIN_CORR);
+    const bool clear_bursts = r->bursty && r->hi >= RHY_MIN_HI;
+    // DJI se juge avant le niveau : avec des salves courtes, le récepteur mesure surtout les silences.
+    if (tdd && clear_bursts && video_lines < RHY_MIN_LINES) return SIG_DJI;
+    if (level_dbm == RHY_LEVEL_UNKNOWN ? !clear_bursts : level_dbm < RHY_MIN_DBM) return SIG_NONE;
+    if (video_lines >= RHY_MIN_LINES) return SIG_ANALOG;
+    if (tdd) return SIG_DJI;
+    if (r->bursty && r->duty_pct < RHY_CONT_DUTY) return SIG_OTHER;
+    if (clip_pct > RHY_MAX_CLIP) return SIG_TOO_STRONG;
+    if (cv_pct > RHY_OFDM_MAX_CV) return SIG_OTHER;
+    if (cv_pct >= RHY_OFDM_CV) return SIG_HDZERO;
+    if (cv_pct <= RHY_FM_CV) return SIG_ANALOG_WEAK;
+    return SIG_OTHER;
+}
+
+static inline const char *sig_name(sig_kind_t k)
+{
+    switch (k) {
+    case SIG_NONE:        return "NONE";
+    case SIG_ANALOG:      return "ANALOG";
+    case SIG_ANALOG_WEAK: return "ANALOG?";
+    case SIG_HDZERO:      return "HDZERO";
+    case SIG_DJI:         return "DJI";
+    case SIG_TOO_STRONG:  return "TOO_STRONG";
+    default:              return "OTHER";
+    }
+}

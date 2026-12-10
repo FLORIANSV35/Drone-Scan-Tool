@@ -198,6 +198,10 @@ Alternatively, pair interactively without a phrase: put both devices into bindin
 
 Only the characters the goggles' font can draw are safe (the web app sends upper-case letters, digits, space, `.`, `:`, `-`); anything else shows as a cross.
 
+## Signal-type detector (experimental, second ESP32-C5)
+
+`firmware/c5_sigid/` turns a spare Waveshare ESP32-C5-Zero into a detector that says whether a 5.8 GHz signal is analog, HDZero or DJI: see [its README](firmware/c5_sigid/README.md). It is built on **[C5VRX](https://github.com/Twotoz/C5VRX) by Twotoz and the C5VRX contributors** ([website](https://twotoz.github.io/C5VRX/), where their Discord invite is; GPL-3.0-only).
+
 ## Disclaimer
 
 This tool is passive: it only listens. Check your local regulations on receiving and using this data before using it.
