@@ -1684,6 +1684,10 @@
       <div class="lt-field">
         <label class="lt-checkbox"><input type="checkbox" id="lt-voice"> 🔊 Annonces vocales</label>
       </div>
+      <div class="lt-field">
+        <label class="lt-checkbox"><input type="checkbox" id="lt-armvoice"> 🗣 Dire « Arm your quad » avant le départ</label>
+        <div class="lt-hint">Le départ commence par 5 s de décompte, silencieuses si la case est décochée.</div>
+      </div>
     </div>
     <div class="lt-sp-section-label">Timer autonome</div>
     <div class="lt-field">
@@ -5060,7 +5064,7 @@ document.getElementById('btn-flash-start').addEventListener('click', async () =>
   //               évite de compter le drone encore au niveau de la porte au départ
   //   minLap      temps minimum (s) d'un tour : un passage plus proche du précédent est ignoré
   //               (anti-rebond, ou drone passé par accident)
-  const LT_DEFAULT_SETTINGS = { voice: false, mode: 'practice', laps: 3, minHoleshot: 1, minLap: 1 };
+  const LT_DEFAULT_SETTINGS = { voice: false, armVoice: false, mode: 'practice', laps: 3, minHoleshot: 1, minLap: 1 };
   let ltNoTrackSettings = { ...LT_DEFAULT_SETTINGS };
   // Réglages enregistrés avant ces deux options : l'ancien « temps minimum du 1er tour » devient celui du hole shot.
   function ltNormSettings(S) {
@@ -5096,6 +5100,7 @@ document.getElementById('btn-flash-start').addEventListener('click', async () =>
         pilotCount: ltPilotCount,
         // réglages « sans track » (ceux des tracks sont stockés avec eux)
         mode: ltNoTrackSettings.mode, lapsToWin: ltNoTrackSettings.laps, voice: ltNoTrackSettings.voice,
+        armVoice: ltNoTrackSettings.armVoice,
         minHoleshot: ltNoTrackSettings.minHoleshot, minLap: ltNoTrackSettings.minLap,
         pilots: ltPilots.map(p => ({
           id: p.id, name: p.name, channel: p.channel, entry: p.entry, exit: p.exit, bindPhrase: p.bindPhrase,
@@ -5114,6 +5119,7 @@ document.getElementById('btn-flash-start').addEventListener('click', async () =>
       mode: saved.mode === 'race' ? 'race' : 'practice',
       laps: saved.lapsToWin || LT_DEFAULT_SETTINGS.laps,
       voice: !!saved.voice,
+      armVoice: !!saved.armVoice,
       minHoleshot: saved.minHoleshot != null ? saved.minHoleshot : Math.max(1, saved.minFirstLap || 0),
       minLap: saved.minLap != null ? saved.minLap : 1,
     };
@@ -6420,15 +6426,17 @@ document.getElementById('btn-flash-start').addEventListener('click', async () =>
     const btn = document.getElementById('lt-race-stopstart');
     btn.disabled = true;
     document.getElementById('lt-race-status').textContent = 'Prépare-toi…';
+    ltSayArm();
     ltS3SendConfig();
     ltEspSend('RACE:START');
     clearTimeout(ltS3StageTimer);
     ltS3StageTimer = setTimeout(() => {   // départ jamais confirmé (liaison perdue ?) : on rend la main
-      if (!ltRaceRunning) { btn.disabled = false; document.getElementById('lt-race-status').textContent = 'Le S3 n\'a pas confirmé le départ.'; ltEspSend('RACE:STATE?'); }
-    }, 12000);
+      if (!ltRaceRunning) { ltStopCountdown(); btn.disabled = false; document.getElementById('lt-race-status').textContent = 'Le S3 n\'a pas confirmé le départ.'; ltEspSend('RACE:STATE?'); }
+    }, 16000);
   };
   function ltS3Err(code) {
     clearTimeout(ltS3StageTimer);
+    if (code !== 'BUSY') ltStopCountdown();   // BUSY : un départ est justement en cours
     document.getElementById('lt-race-stopstart').disabled = false;
     document.getElementById('lt-race-status').textContent = {
       BUSY: 'Une course est déjà en cours sur le S3.',
@@ -6438,15 +6446,17 @@ document.getElementById('btn-flash-start').addEventListener('click', async () =>
     }[code] || ('Le S3 refuse le départ (' + code + ').');
     if (code === 'BUSY') ltEspSend('RACE:STATE?');
   }
-  function ltS3OnStaging(n) {
+  function ltS3OnStaging(n, delay) {
     ltRaceNum = n; ltRaceAnnounce = `${ltOsdTrackPrefix()}RACE ${n}`;
     ltUnlockAudio();
     document.getElementById('lt-race-stopstart').disabled = true;
-    document.getElementById('lt-race-status').textContent = 'Prépare-toi…';
+    // Un S3 pas encore mis à jour donne le départ en moins de 5 s : pas de décompte dans ce cas.
+    if (delay > LT_COUNTDOWN_S * 1000) ltCountdown(false);
+    else document.getElementById('lt-race-status').textContent = 'Prépare-toi…';
     clearTimeout(ltS3StageTimer);
     ltS3StageTimer = setTimeout(() => {
-      if (!ltRaceRunning) { document.getElementById('lt-race-stopstart').disabled = false; ltEspSend('RACE:STATE?'); }
-    }, 12000);
+      if (!ltRaceRunning) { ltStopCountdown(); document.getElementById('lt-race-stopstart').disabled = false; ltEspSend('RACE:STATE?'); }
+    }, 16000);
   }
   // GO : le S3 donne l'instant du zéro (horloge du C5). On passe en course « détectée par le S3 », comme avant,
   // sans envoyer de départ ni d'OSD (c'est fait), ni de bip (OSD « GO » / buzzer du S3).
@@ -6463,6 +6473,7 @@ document.getElementById('btn-flash-start').addEventListener('click', async () =>
   }
   function ltS3OnStop(n, dur) {
     clearTimeout(ltS3StageTimer);
+    ltStopCountdown();   // annulée avant le bip
     document.getElementById('lt-race-stopstart').disabled = false;
     if (ltRaceRunning && ltRaceS3) {
       ltS3StopFromDevice = true;
@@ -6551,7 +6562,7 @@ document.getElementById('btn-flash-start').addEventListener('click', async () =>
     switch (f[1]) {
       case 'T': ltS3OnState(n(2), n(3), n(4)); break;
       case 'A':
-        if (f[2] === 'STAGING') ltS3OnStaging(n(3));
+        if (f[2] === 'STAGING') ltS3OnStaging(n(3), n(4));
         else if (f[2] === 'START') ltS3OnStart(n(3), n(4));
         else if (f[2] === 'STOP') ltS3OnStop(n(3), n(4));
         else if (f[2] === 'ERR') ltS3Err(f[3]);
@@ -6695,6 +6706,7 @@ document.getElementById('btn-flash-start').addEventListener('click', async () =>
     document.getElementById('lt-minhs-val').textContent = `${S.minHoleshot.toFixed(1)} s`;
     document.getElementById('lt-minlap-val').textContent = `${S.minLap.toFixed(1)} s`;
     document.getElementById('lt-voice').checked = !!S.voice;
+    document.getElementById('lt-armvoice').checked = !!S.armVoice;
     document.getElementById('lt-span-val').textContent = `${Math.round(ltSpanDb)} dB`;
     document.getElementById('lt-span-label').textContent = String(Math.round(ltSpanDb));
     const spanField = document.getElementById('lt-span-val').closest('.lt-field');
@@ -6728,6 +6740,9 @@ document.getElementById('btn-flash-start').addEventListener('click', async () =>
   document.getElementById('lt-minlap-plus').addEventListener('click', () => ltStepSetting('minLap', 0.5, 0.5, 120));
   document.getElementById('lt-voice').addEventListener('change', (e) => {
     ltCurSettings().voice = e.target.checked; ltSaveCurSettings();
+  });
+  document.getElementById('lt-armvoice').addEventListener('change', (e) => {
+    ltCurSettings().armVoice = e.target.checked; ltSaveCurSettings();
   });
 
   // Changer l'échelle ne doit pas changer la détection : les seuils (et l'historique affiché) sont convertis pour
@@ -6877,6 +6892,34 @@ document.getElementById('btn-flash-start').addEventListener('click', async () =>
     } catch (_) {}
   }
 
+  // Départ : 5 s de décompte (silencieuses, ou « Arm your quad »), puis un délai aléatoire de 1 à 5 s, puis le bip.
+  const LT_COUNTDOWN_S = 5;
+  let ltCountTimers = [];
+  function ltStopCountdown() {
+    if (!ltCountTimers.length) return;
+    ltCountTimers.forEach(clearTimeout); ltCountTimers = [];
+    if (!ltRaceRunning) document.getElementById('lt-race-stopstart').textContent = '● START';
+  }
+  // « Arm your quad », dès l'appui sur START. En mode autonome la réponse du S3 repasse ici : on ne le redit pas.
+  let ltArmSaidAt = -Infinity;
+  function ltSayArm() {
+    if (!ltCurSettings().armVoice || !window.speechSynthesis || performance.now() - ltArmSaidAt < 4000) return;
+    ltArmSaidAt = performance.now();
+    try { const u = new SpeechSynthesisUtterance('Arm your quad'); u.lang = 'en-US'; window.speechSynthesis.speak(u); } catch (_) {}
+  }
+  // osd : true pour l'afficher aussi dans les lunettes (en mode autonome, c'est le S3 qui le fait).
+  function ltCountdown(osd) {
+    ltStopCountdown();
+    ltSayArm();
+    const show = (left) => {
+      document.getElementById('lt-race-stopstart').textContent = left ? String(left) : '…';
+      document.getElementById('lt-race-status').textContent = left ? `Départ dans ${left} s` : 'Prépare-toi…';
+      if (osd) ltPilots.slice(0, ltPilotCount).forEach(p => ltSendOSD(p, left ? `${ltRaceAnnounce}\n${left}` : ltRaceAnnounce, { keep: true })); // reste jusqu'au GO
+    };
+    show(LT_COUNTDOWN_S);
+    for (let i = 1; i <= LT_COUNTDOWN_S; i++) ltCountTimers.push(setTimeout(() => show(LT_COUNTDOWN_S - i), i * 1000));
+  }
+
   let ltStagingPending = false;   // départ en préparation : un 2e ordre (message radio répété) est ignoré, sinon 2 bips
   function ltBeginStaging() {
     ltUnlockAudio();
@@ -6885,13 +6928,12 @@ document.getElementById('btn-flash-start').addEventListener('click', async () =>
     if (ltStagingPending) return;
     ltStagingPending = true;
     btn.disabled = true;
-    document.getElementById('lt-race-status').textContent = 'Prépare-toi…';
-    // Dès l'appui : annonce track + numéro de race sur l'OSD (pendant le
-    // délai de départ aléatoire), puis "GO" + annonce au vrai départ.
+    // Dès l'appui : annonce track + numéro de race sur l'OSD avec le décompte,
+    // puis "GO" + annonce au vrai départ.
     ltRaceNum = ltNextRaceNumber();
     ltRaceAnnounce = `${ltOsdTrackPrefix()}RACE ${ltRaceNum}`;
-    ltPilots.slice(0, ltPilotCount).forEach(p => ltSendOSD(p, ltRaceAnnounce, { keep: true })); // reste jusqu'au GO
-    const delay = 1000 + Math.random() * 4000;
+    ltCountdown(true);
+    const delay = LT_COUNTDOWN_S * 1000 + 1000 + Math.random() * 4000;
     const startAt = performance.now() + delay;
     // Le S3 reçoit le départ un peu avant le bip, avec l'instant exact du bip.
     setTimeout(() => ltEspPreStart(startAt), Math.max(0, delay - LT_START_LEAD_MS));
@@ -6919,6 +6961,7 @@ document.getElementById('btn-flash-start').addEventListener('click', async () =>
   });
 
   function ltStartRace() {
+    ltStopCountdown();
     ltRaceData = {};
     const now = performance.now();
     // Détection par le S3 si on est connecté à un S3 qui sait le faire ; sinon locale, comme avant.

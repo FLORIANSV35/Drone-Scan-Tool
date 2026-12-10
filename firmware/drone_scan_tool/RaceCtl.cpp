@@ -13,6 +13,7 @@
 #define RC_PASS_MAX_C5 5917
 #define RC_STAGE_MIN_MS 1000
 #define RC_STAGE_SPAN_MS 4000        // délai de départ aléatoire : 1 à 5 s
+#define RC_COUNTDOWN_S 5             // décompte silencieux sur l'OSD, avant le délai aléatoire
 #define RC_OSD_CLEAR_MS 3000
 #define RC_SAVE_DELAY_MS 2000
 
@@ -40,6 +41,8 @@ static SemaphoreHandle_t s_mtx = nullptr;      // protège s_cfg (commandes depu
 static QueueHandle_t s_q = nullptr, s_out = nullptr;
 static volatile RcState s_state = ST_IDLE;
 static uint32_t s_goAt = 0, s_t0 = 0, s_startMs = 0;
+static uint32_t s_countEndAt = 0;
+static int s_countShown = -1;
 static uint32_t s_clearAt[RC_SLOTS] = {0};
 static bool     s_dirty = false; static uint32_t s_dirtyAt = 0;
 static uint32_t s_epochBase = 0, s_epochAtMs = 0;
@@ -112,15 +115,25 @@ static void startRace() {
   xSemaphoreGive(s_mtx);
   cfgSaveNow();
 
-  uint32_t delay = RC_STAGE_MIN_MS + (esp_random() % (RC_STAGE_SPAN_MS + 1));
+  uint32_t delay = RC_COUNTDOWN_S * 1000 + RC_STAGE_MIN_MS + (esp_random() % (RC_STAGE_SPAN_MS + 1));
   s_t0 = last + delay;                       // instant du bip, à l'horloge du C5
   c5LapStartAt(s_t0);                        // le zéro de la course est le bip
   s_goAt = millis() + delay;
+  s_countEndAt = millis() + RC_COUNTDOWN_S * 1000;
+  s_countShown = -1;                         // l'OSD est envoyé par countdownTick
   s_state = ST_STAGING;
-  char a[64], o[96]; trackAnnounce(a, sizeof(a));
-  osdAll(a, true);                           // reste affiché jusqu'au GO
-  (void)o;
   out("RC,A,STAGING,%u,%lu\n", s_cfg.raceNum, (unsigned long)delay);
+}
+
+// Annonce + décompte sur l'OSD, puis l'annonce seule pendant le délai aléatoire (reste affichée jusqu'au GO).
+static void countdownTick(uint32_t now) {
+  int32_t ms = (int32_t)(s_countEndAt - now);
+  int left = ms > 0 ? (ms + 999) / 1000 : 0;
+  if (left == s_countShown) return;
+  s_countShown = left;
+  char a[64], o[96]; trackAnnounce(a, sizeof(a));
+  if (left) snprintf(o, sizeof(o), "%s~%d", a, left); else snprintf(o, sizeof(o), "%s", a);
+  osdAll(o, true);
 }
 
 static void goRace() {
@@ -200,6 +213,7 @@ static void raceTask(void *) {
       }
     }
     uint32_t now = millis();
+    if (s_state == ST_STAGING) countdownTick(now);
     if (s_state == ST_STAGING && (int32_t)(now - s_goAt) >= 0) goRace();
     for (uint8_t i = 0; i < RC_SLOTS; i++)
       if (s_clearAt[i] && (int32_t)(now - s_clearAt[i]) >= 0) { s_clearAt[i] = 0; osdTo(i, "", true); }
