@@ -1,0 +1,129 @@
+diff --git a/multipilot/src/CMakeLists.txt b/multipilot/src/CMakeLists.txt
+index b35c094..0945903 100644
+--- a/multipilot/src/CMakeLists.txt
++++ b/multipilot/src/CMakeLists.txt
+@@ -1,5 +1,5 @@
+ idf_component_register(
+-    SRCS "main.cpp" "dump.cpp" "radio.cpp" "meter.cpp" "frame.cpp" "link.cpp" "node.cpp" "node_core.cpp" "rh_usb.cpp" "status_led.cpp"
++    SRCS "main.cpp" "dump.cpp" "radio.cpp" "meter.cpp" "frame.cpp" "link.cpp" "node.cpp" "node_core.cpp" "rh_usb.cpp" "status_led.cpp" "ident.cpp"
+     INCLUDE_DIRS "."
+     PRIV_REQUIRES esp_wifi esp_phy nvs_flash esp_event esp_timer heap esp_driver_usb_serial_jtag esp_driver_uart
+                   app_update esp_app_format mbedtls esp_driver_gpio esp_driver_rmt)
+diff --git a/multipilot/src/main.cpp b/multipilot/src/main.cpp
+index d294795..ee76095 100644
+--- a/multipilot/src/main.cpp
++++ b/multipilot/src/main.cpp
+@@ -19,6 +19,7 @@
+ #include "esp_rom_sys.h"
+ #include "esp_timer.h"
+ #include "frame.h"
++#include "ident.h"
+ #include "freertos/FreeRTOS.h"
+ #include "freertos/task.h"
+ #include "link.h"
+@@ -188,6 +189,13 @@ public:
+         return ok;
+     }
+     int gainMax() override { return radio::gainMax(); }
++    bool identify(int mhz, char* out, size_t cap) override {
++        ident::Result r;
++        const bool ok = ident::run(mhz, &r, false);
++        appliedGain_ = -1;   // the identification moved the gain
++        if (ok) snprintf(out, cap, "%s,%d,%d,%d", r.kind, r.votes, r.shots, r.levelDbm);
++        return ok;
++    }
+ 
+     // Scan-mode CPU cycles per stage. `between` is the node's work from one
+     // measure() to the next hop inside a cycle (filter, value); `boundary`
+@@ -621,6 +629,12 @@ void handle(char* line) {
+         if (cfg.scanning) nodelink::deactivate();
+         resetFilters();
+         say("scan %s\n", cfg.scanning ? "on" : "off");
++    } else if (!strcmp(cmd, "id") && arg) {
++        const int mhz = atoi(arg);
++        ident::Result r;
++        if (mhz < kMinMhz || mhz > kMaxMhz) say("ID %d: out of range\n", mhz);
++        else if (!ident::run(mhz, &r, true)) say("ID freq=%d failed\n", mhz);
++        else say("ID freq=%d kind=%s votes=%d/%d level_dbm=%d gain=%d\n", mhz, r.kind, r.votes, r.shots, r.levelDbm, r.gain);
+     } else if (!strcmp(cmd, "node")) {
+         nodelink::console(arg);
+     } else if (!strcmp(cmd, "pilots") && arg) {
+diff --git a/multipilot/src/node_core.cpp b/multipilot/src/node_core.cpp
+index 43699f1..9333e52 100644
+--- a/multipilot/src/node_core.cpp
++++ b/multipilot/src/node_core.cpp
+@@ -160,6 +160,15 @@ void Core::handle(const char* p, uint32_t nowUs) {
+         endUpdate(true, nowUs);
+     } else if (!strcmp(p, "A")) {
+         endUpdate(false, nowUs);
++    } else if (p[0] == 'I' && p[1] == ',' && parseUint(p + 2, &v)) {
++        if (v < kMinMhz || v > kMaxMhz) {
++            ++rejected;
++            char reply[24];
++            snprintf(reply, sizeof reply, "i,%d,ERR", v);
++            send(reply);
++        } else {
++            identMhz_ = v;
++        }
+     } else if (p[0] == 'F' && p[1] == ',' && parseUint(p + 2, &v)) {
+         mhz_ = v;
+         scanMask_ = 0;
+@@ -411,6 +420,20 @@ void Core::step(uint32_t nowUs) {
+         send("u,err,timeout");
+         status(nowUs);
+     }
++    if (identMhz_ && state_ != State::Update) {
++        const int mhz = identMhz_;
++        identMhz_ = 0;
++        char result[48], reply[64];
++        if (radio_.identify(mhz, result, sizeof result)) snprintf(reply, sizeof reply, "i,%d,%s", mhz, result);
++        else snprintf(reply, sizeof reply, "i,%d,ERR", mhz);
++        send(reply);
++        // Scan mode retunes every slot anyway; single-frequency mode must come back.
++        if (state_ == State::Ok) {
++            state_ = State::Tuning;
++            needTune_ = true;
++        }
++        return;
++    }
+     if (state_ == State::Scan && (!scanShared_ || (int32_t)(nowUs - nextScanUs_) >= 0)) {
+         // Sharing captures must not turn a short scan into a UART flood.
+         // Distinct-frequency scans retain their original full-rate schedule.
+diff --git a/multipilot/src/node_core.h b/multipilot/src/node_core.h
+index d7c3436..a3d3017 100644
+--- a/multipilot/src/node_core.h
++++ b/multipilot/src/node_core.h
+@@ -7,7 +7,9 @@
+ // Lines are  <payload>*<HH>\n  with HH the upper-case hex XOR of the payload.
+ //   S3 -> C5:  F,<MHz>   G,<gain>   Q
+ //              P,<MHz>,...                     up to 8 slots, 0 = slot off (fw 2)
+-//   C5 -> S3:  R,<seq u8>,<rssi 0-1023>       about 1 kHz, only in OK
++//              I,<MHz>                         identify the signal there (added by Drone Scan Tool)
++//   C5 -> S3:  i,<MHz>,<kind>,<votes>,<shots>,<dBm>   or i,<MHz>,ERR
++//              R,<seq u8>,<rssi 0-1023>       about 1 kHz, only in OK
+ //              S,<MHz>,<gain>,<state>,<fw>,<version>,<board>
+ //                                              after every F/G/P/Q, and a heartbeat
+ //
+@@ -93,6 +95,14 @@ public:
+     // middle of the measurement (set even when it fails).
+     virtual bool measure(float* db, uint32_t* tUs) = 0;
+     virtual int gainMax() = 0;
++    // Identify the signal at mhz (about 0.4 s; leaves the radio retuned).
++    // Writes "<kind>,<votes>,<shots>,<level dBm>". false if it couldn't.
++    virtual bool identify(int mhz, char* out, size_t cap) {
++        (void)mhz;
++        (void)out;
++        (void)cap;
++        return false;
++    }
+ };
+ 
+ class Io {
+@@ -178,6 +188,7 @@ private:
+     State state_ = State::NoFreq;
+     int mhz_ = 0;
+     int gain_ = 30;
++    int identMhz_ = 0;   // an I command waiting for step()
+     bool needTune_ = false, needGain_ = false;
+     uint8_t seq_ = 0;
+     uint32_t nextSampleUs_ = 0, lastStatusUs_ = 0;

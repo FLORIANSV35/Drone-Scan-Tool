@@ -17,6 +17,10 @@ static volatile uint32_t s_statusSeq = 0;     // +1 à chaque ligne "S,…" reç
 static C5Parser       *s_parser = nullptr;
 static C5Decimator    *s_dec = nullptr;
 static volatile bool   s_streaming = false;   // au moins un slot allumé
+// Identification d'une fréquence (C5:ID:) : le C5 prend la radio environ 0,4 s, le balayage attend sa réponse.
+static volatile uint16_t s_idMhz = 0;      // fréquence demandée, 0 = aucune demande en cours
+static volatile uint32_t s_idSentAt = 0;
+#define ID_TIMEOUT_MS 1500
 static uint16_t        s_pilots[C5_SLOTS] = {0};
 static char            s_status[C5_LINE_MAX] = "";  // dernière ligne "S,…" du C5
 static volatile bool   s_inScan = false;
@@ -79,6 +83,13 @@ static void verifyTick(uint32_t now);
 static void enqueue(const char *s);
 
 static void onLine(const char *payload, void *) {
+  if (payload[0] == 'i' && payload[1] == ',') {          // i,<MHz>,<type>,<votes>,<mesures>,<dBm>
+    char line[C5_LINE_MAX];
+    snprintf(line, sizeof(line), "ID,%s\n", payload + 2);
+    s_idMhz = 0;
+    enqueue(line);
+    return;
+  }
   if (payload[0] == 'S' && payload[1] == ',') {
     portENTER_CRITICAL(&s_mux);
     strncpy(s_status, payload, sizeof(s_status) - 1); s_status[sizeof(s_status) - 1] = 0;
@@ -162,6 +173,12 @@ static void swOnRecord(const C5Record &r) {
 }
 
 static void swStep(uint32_t now) {
+  if (s_idMhz) {
+    if (millis() - s_idSentAt <= ID_TIMEOUT_MS) { s_swState = SW_IDLE; return; }   // on reprendra au même groupe
+    char line[24]; snprintf(line, sizeof(line), "ID,%u,NOREPLY\n", (unsigned)s_idMhz);   // C5 sans cette fonction, ou muet
+    s_idMhz = 0;
+    enqueue(line);
+  }
   if (s_streaming || s_swN == 0) { s_swState = SW_IDLE; s_swIdx = 0; return; }
   switch (s_swState) {
     case SW_IDLE:
@@ -472,6 +489,14 @@ bool c5LinkHandleCommand(const char *cmd) {
     s_streaming = false; sendPilots();
     if (s_lap) { xSemaphoreTake(s_lapMtx, portMAX_DELAY); for (int i = 0; i < C5_SLOTS; i++) s_lap->setSlotFreq((uint8_t)i, 0); xSemaphoreGive(s_lapMtx); }
     IO.println("ACK:C5=OFF");
+  } else if (strncmp(c, "ID:", 3) == 0) {
+    long f = atol(c + 3);
+    if (f < 5180 || f > 5917) IO.printf("ID,%ld,ERR_FREQ\n", f);
+    else if (s_streaming || s_idMhz) IO.printf("ID,%ld,BUSY\n", f);   // le chrono a la priorité
+    else {
+      s_idSentAt = millis(); s_idMhz = (uint16_t)f;
+      char p[16]; snprintf(p, sizeof(p), "I,%ld", f); sendLine(p);
+    }
   } else if (strncmp(c, "GAIN:", 5) == 0) {
     char p[24]; snprintf(p, sizeof(p), "G,%d", atoi(c + 5)); sendLine(p);
     IO.println("ACK:C5=GAIN");

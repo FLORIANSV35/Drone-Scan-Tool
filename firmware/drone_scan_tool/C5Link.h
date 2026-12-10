@@ -11,6 +11,9 @@
 //   C5:PILOTS:<f0>,...,<f7>   fréquences MHz des pilotes (0 = slot éteint)
 //   C5:OFF                    éteint tous les slots (arrête le flux R,…)
 //   C5:GAIN:<n>               gain de réception forcé
+//   C5:ID:<MHz>               identifie le signal à cette fréquence (C5MK avec l'ajout ../c5mk_ident/ seulement)
+//                             -> "ID,<MHz>,<ANALOG|HDZERO|DJI|NONE|OTHER|TOO_STRONG>,<votes>,<mesures>,<dBm>"
+//                             ou "ID,<MHz>,BUSY" (pilotes actifs) · "ID,<MHz>,ERR_FREQ" · "ID,<MHz>,NOREPLY"
 //   C5:RATE:<ms>              fenêtre de réduction, 5..200 ms (défaut 20)
 //   C5:STATUS?                dernier statut du C5 et compteurs
 //   C5:SYNC?                  dernière ligne de vérification « V,… » (voir ci-dessous)
