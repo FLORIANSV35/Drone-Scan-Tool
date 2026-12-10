@@ -6877,10 +6877,13 @@ document.getElementById('btn-flash-start').addEventListener('click', async () =>
     } catch (_) {}
   }
 
+  let ltStagingPending = false;   // départ en préparation : un 2e ordre (message radio répété) est ignoré, sinon 2 bips
   function ltBeginStaging() {
     ltUnlockAudio();
     const btn = document.getElementById('lt-race-stopstart');
     if (window.ltS3Active && window.ltS3Active()) { window.ltS3BeginStaging(); return; }
+    if (ltStagingPending) return;
+    ltStagingPending = true;
     btn.disabled = true;
     document.getElementById('lt-race-status').textContent = 'Prépare-toi…';
     // Dès l'appui : annonce track + numéro de race sur l'OSD (pendant le
@@ -6893,6 +6896,7 @@ document.getElementById('btn-flash-start').addEventListener('click', async () =>
     // Le S3 reçoit le départ un peu avant le bip, avec l'instant exact du bip.
     setTimeout(() => ltEspPreStart(startAt), Math.max(0, delay - LT_START_LEAD_MS));
     setTimeout(() => {
+      ltStagingPending = false;
       btn.disabled = false;
       ltStartRace();
     }, delay);
