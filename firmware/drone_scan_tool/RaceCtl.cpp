@@ -46,7 +46,6 @@ static int s_countShown = -1;
 static uint32_t s_clearAt[RC_SLOTS] = {0};
 static bool     s_dirty = false; static uint32_t s_dirtyAt = 0;
 static uint32_t s_epochBase = 0, s_epochAtMs = 0;
-static uint32_t s_bootAutoAt = 0;
 static Preferences s_prefs;
 
 // ── sorties ──────────────────────────────────────────────────────────
@@ -104,6 +103,7 @@ static void startRace() {
   if (!c5LinkPilotsActive()) {
     if (!any) { out("RC,A,ERR,NO_PILOTS\n"); return; }
     c5ApplyPilots(f);
+    for (int i = 0; i < RC_SLOTS; i++) c5LapSetFixedFloor((uint8_t)i, s_cfg.noiseX10[i] ? s_cfg.noiseX10[i] / 10.0f : 0.0f);   // changer les fréquences a remis le bruit à zéro
   }
   uint32_t last = 0;
   for (int w = 0; w < 100 && !c5LapClock(&last); w++) vTaskDelay(pdMS_TO_TICKS(20));   // attend le flux du C5
@@ -218,16 +218,6 @@ static void raceTask(void *) {
     for (uint8_t i = 0; i < RC_SLOTS; i++)
       if (s_clearAt[i] && (int32_t)(now - s_clearAt[i]) >= 0) { s_clearAt[i] = 0; osdTo(i, "", true); }
     if (s_dirty && now - s_dirtyAt > RC_SAVE_DELAY_MS) cfgSaveNow();
-    // Mode autonome : au démarrage, on active les pilotes de la configuration sans attendre l'appli.
-    if (s_bootAutoAt && (int32_t)(now - s_bootAutoAt) >= 0) {
-      s_bootAutoAt = 0;
-      if (s_cfg.autoMode && !c5LinkPilotsActive()) {
-        uint16_t f[RC_SLOTS] = {0};
-        for (int i = 0; i < s_cfg.nPilots; i++) f[i] = s_cfg.pilots[i].freq;
-        c5ApplyPilots(f);
-        for (int i = 0; i < RC_SLOTS; i++) c5LapSetFixedFloor((uint8_t)i, s_cfg.noiseX10[i] ? s_cfg.noiseX10[i] / 10.0f : 0.0f);   // setSlotFreq a remis le bruit à zéro
-      }
-    }
   }
 }
 
@@ -241,12 +231,12 @@ void raceBegin() {
   size_t n = s_prefs.getBytes("cfg", &s_cfg, sizeof(s_cfg));
   s_prefs.end();
   if (n != sizeof(s_cfg) || s_cfg.magic != RC_CFG_MAGIC) cfgDefaults();
+  s_cfg.autoMode = 1;                                // le S3 mène toujours la course ; l'appli vient par-dessus
   // Applique au moteur de détection ce que le S3 a mémorisé (l'appli le renvoie de toute façon à la connexion).
   c5LapSetSpan(s_cfg.spanDb);
   for (uint8_t i = 0; i < RC_SLOTS; i++)           // les slots non utilisés ne détectent rien (Entry 101, comme l'appli)
     c5LapSetThresholds(i, i < s_cfg.nPilots ? s_cfg.pilots[i].entry : 101, i < s_cfg.nPilots ? s_cfg.pilots[i].exit : 100);
   c5LinkSetPassListener(onPassCb);
-  s_bootAutoAt = millis() + 3000;                    // laisse le C5 démarrer
   xTaskCreatePinnedToCore(raceTask, "racectl", 8192, nullptr, 2, nullptr, 1);
 }
 
@@ -366,8 +356,7 @@ bool raceHandleCommand(const char *cmd) {
     if (f) copyField(st.track, sizeof(st.track), f); else st.track[0] = 0;
     xSemaphoreTake(s_mtx, portMAX_DELAY); s_cfg.s = st; cfgDirty(); xSemaphoreGive(s_mtx);
   } else if (strncmp(c, "AUTO:", 5) == 0) {
-    xSemaphoreTake(s_mtx, portMAX_DELAY); s_cfg.autoMode = atoi(c + 5) ? 1 : 0; cfgDirty(); xSemaphoreGive(s_mtx);
-    if (s_cfg.autoMode && !c5LinkPilotsActive()) s_bootAutoAt = millis();   // active les pilotes tout de suite
+    // Ancienne option, encore envoyée par l'appli : le S3 mène toujours la course.
   } else if (strncmp(c, "TIME:", 5) == 0) {
     s_epochBase = (uint32_t)strtoul(c + 5, nullptr, 10); s_epochAtMs = millis();
   } else if (strcmp(c, "START") == 0) {

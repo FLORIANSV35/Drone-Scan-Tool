@@ -1689,9 +1689,8 @@
         <div class="lt-hint">Le départ commence par 5 s de décompte, silencieuses si la case est décochée.</div>
       </div>
     </div>
-    <div class="lt-sp-section-label">Timer autonome</div>
+    <div class="lt-sp-section-label">Timer</div>
     <div class="lt-field">
-      <label class="lt-checkbox"><input type="checkbox" id="lt-s3auto"> 🤖 Le S3 mène la course (sans téléphone)</label>
       <div id="lt-s3auto-hint" class="lt-hint"></div>
     </div>
 
@@ -1941,7 +1940,7 @@ async function connect() {
       ok ? 'Connecté' : `Aucune réponse de l'ESP (${chosenBaud} et ${otherBaud} bauds essayés)`
     );
     startReading();
-    if (ok && typeof window.ltSyncC5IfActive === 'function') window.ltSyncC5IfActive(); // Laptimer : pilotes, seuils, état de la course
+    if (ok && typeof window.ltOnConnected === 'function') window.ltOnConnected(); // Laptimer : pilotes, seuils, état de la course
     if (ok) { bpSendMode(); bpSyncModeUI(); }
   } catch(e) {
     port = null; writer = null;
@@ -2083,7 +2082,7 @@ async function connectBluetooth() {
     writer.write('SCANAPP:HELLO\n').catch(() => {});
     document.getElementById('ble-phy-status').textContent = '';
     writer.write(`BLE:PHY:${document.getElementById('sel-ble-phy').value}\n`).catch(() => {});
-    if (typeof window.ltSyncC5IfActive === 'function') window.ltSyncC5IfActive();
+    if (typeof window.ltOnConnected === 'function') window.ltOnConnected();
     bpSendMode(); bpSyncModeUI();
     const activeStep = document.querySelector('.btn-step.active');
     if (activeStep && parseInt(activeStep.dataset.step) > 0) sendStep(parseInt(activeStep.dataset.step));
@@ -5495,7 +5494,7 @@ document.getElementById('btn-flash-start').addEventListener('click', async () =>
       return;
     }
     if (on) { if (!ltRaceRunning) ltBeginStaging(); }
-    else { if (ltRaceRunning) ltStopRace(); }
+    else { if (ltRaceRunning) ltStopRace(); else ltCancelStaging(); }
   };
 
   // ── Glisser-déposer des seuils Entry (poignée haute) / Exit (basse) ──
@@ -5998,7 +5997,13 @@ document.getElementById('btn-flash-start').addEventListener('click', async () =>
   window.ltSyncC5IfActive = function () {
     if (document.getElementById('tab-laptimer').classList.contains('active')) window.ltSyncC5();
   };
+  // À la connexion : Laptimer ouvert → pilotes ; sinon on demande seulement au S3 où il en est.
+  window.ltOnConnected = function () {
+    if (document.getElementById('tab-laptimer').classList.contains('active')) window.ltSyncC5();
+    else window.ltS3Probe();
+  };
   window.ltOnLaptimerHidden = function () {
+    if (ltRaceRunning || ltStagingPending || ltS3State > 0) return;   // course en cours : le C5 reste sur les pilotes
     if (typeof writer !== 'undefined' && writer) writer.write('C5:OFF\n').catch(() => {});
   };
 
@@ -6370,15 +6375,13 @@ document.getElementById('btn-flash-start').addEventListener('click', async () =>
   // suivre : elle affiche les passages (« L,P,… » comme avant), annonce à la voix et enregistre la course.
   //   App → S3 : RACE:N / PILOT / SET / AUTO / TIME, RACE:START, RACE:STOP, RACE:STATE?, RACE:RESULTS?
   //   S3 → App : RC,T,état,n°course,auto,pilotes · RC,A,STAGING|START|STOP|ERR · RC,R/P/Q/REND (2 dernières courses)
-  const LT_S3AUTO_KEY = 'dst_lt_s3auto';
-  let ltS3Auto = false;
-  try { ltS3Auto = localStorage.getItem(LT_S3AUTO_KEY) === '1'; } catch (_) {}
   let ltS3Cap = false;               // le S3 a répondu à RACE:STATE? : il sait mener la course
   let ltS3WantCfg = false;           // config à (re)envoyer dès la prochaine réponse
   let ltS3State = 0;                 // 0 repos · 1 départ · 2 course
   let ltS3StageTimer = null, ltS3SyncTimer = null;
   let ltS3StopFromDevice = false;    // l'arrêt vient du S3 : inutile de le lui renvoyer
-  window.ltS3Active = function () { return ltS3Auto && ltS3Cap && ltEspLink(); };
+  // Un S3 qui sait mener la course la mène toujours ; l'appli vient par-dessus. Elle ne la mène que sans un tel timer.
+  window.ltS3Active = function () { return ltS3Cap && ltEspLink(); };
   window.ltS3OsdByS3 = function () { return window.ltS3Active() && bpMode === 'int'; };
   window.ltS3Probe = function () { ltS3WantCfg = true; ltEspSend('RACE:STATE?'); };
 
@@ -6396,7 +6399,7 @@ document.getElementById('btn-flash-start').addEventListener('click', async () =>
     }
     ltEspSend(`RACE:SET:${S.mode === 'race' ? 1 : 0}|${ltLapsToWin()}|${Math.round(ltMinHoleshotMs())}|${Math.round(ltMinLapMs())}|` +
               ltS3Clean(act ? act.track.name : '').slice(0, 24));
-    ltEspSend('RACE:AUTO:' + (ltS3Auto ? 1 : 0));
+    ltEspSend('RACE:AUTO:1');   // pour un S3 au firmware plus ancien, où c'était une option
     ltEspSend('RACE:TIME:' + Math.floor(Date.now() / 1000));
   }
   // Pendant une série de changements (glissement d'un seuil, saisie) : un seul envoi, un peu après le dernier.
@@ -6406,21 +6409,12 @@ document.getElementById('btn-flash-start').addEventListener('click', async () =>
     ltS3SyncTimer = setTimeout(ltS3SendConfig, 600);
   };
   window.ltS3Hint = function () {
-    const el = document.getElementById('lt-s3auto-hint'), cb = document.getElementById('lt-s3auto');
-    if (!el || !cb) return;
-    cb.checked = ltS3Auto;
-    el.textContent = !ltEspLink() ? 'Connecte le timer pour l\'activer.'
-      : !ltS3Cap ? 'Ce timer ne sait pas mener la course seul (firmware sans mode autonome).'
-      : ltS3Auto ? 'Actif : le S3 garde la config, démarre sur le switch DVR du radio (ou START), envoie l\'OSD (backpack intégré) et garde les 2 dernières courses. L\'appli suit et enregistre.'
-      : 'Le S3 garde la config mais ne mène pas la course : c\'est l\'appli qui la mène.';
+    const el = document.getElementById('lt-s3auto-hint');
+    if (!el) return;
+    el.textContent = !ltEspLink() ? 'Connecte le timer.'
+      : !ltS3Cap ? 'Ce timer ne sait pas mener la course : c\'est l\'appli qui la mène.'
+      : 'Le S3 mène la course, avec ou sans téléphone : il démarre sur le switch DVR du radio (ou START), envoie l\'OSD (backpack intégré) et garde les 2 dernières courses. L\'appli ajoute le décompte, le bip, la voix et l\'enregistrement.';
   };
-  document.getElementById('lt-s3auto').addEventListener('change', (e) => {
-    ltS3Auto = e.target.checked;
-    try { localStorage.setItem(LT_S3AUTO_KEY, ltS3Auto ? '1' : '0'); } catch (_) {}
-    ltS3SendConfig();
-    window.ltS3Hint();
-  });
-
   // START pressé avec le S3 autonome : il fait le délai, l'annonce et le départ, l'appli suit (RC,A,…).
   window.ltS3BeginStaging = function () {
     const btn = document.getElementById('lt-race-stopstart');
@@ -6435,8 +6429,10 @@ document.getElementById('btn-flash-start').addEventListener('click', async () =>
     }, 16000);
   };
   function ltS3Err(code) {
+    // Ordre de départ répété (radio) pendant un départ ou une course : on l'ignore, comme quand l'appli mène.
+    if (code === 'BUSY' && (ltRaceRunning || ltCountTimers.length)) return;
     clearTimeout(ltS3StageTimer);
-    if (code !== 'BUSY') ltStopCountdown();   // BUSY : un départ est justement en cours
+    ltStopCountdown();
     document.getElementById('lt-race-stopstart').disabled = false;
     document.getElementById('lt-race-status').textContent = {
       BUSY: 'Une course est déjà en cours sur le S3.',
@@ -6447,11 +6443,12 @@ document.getElementById('btn-flash-start').addEventListener('click', async () =>
     if (code === 'BUSY') ltEspSend('RACE:STATE?');
   }
   function ltS3OnStaging(n, delay) {
+    ltS3State = 1;
     ltRaceNum = n; ltRaceAnnounce = `${ltOsdTrackPrefix()}RACE ${n}`;
     ltUnlockAudio();
     document.getElementById('lt-race-stopstart').disabled = true;
     // Un S3 pas encore mis à jour donne le départ en moins de 5 s : pas de décompte dans ce cas.
-    if (delay > LT_COUNTDOWN_S * 1000) ltCountdown(false);
+    if (delay > LT_COUNTDOWN_S * 1000) ltCountdown(!window.ltS3OsdByS3());   // backpack Bluetooth : l'OSD vient de l'appli
     else document.getElementById('lt-race-status').textContent = 'Prépare-toi…';
     clearTimeout(ltS3StageTimer);
     ltS3StageTimer = setTimeout(() => {
@@ -6459,8 +6456,9 @@ document.getElementById('btn-flash-start').addEventListener('click', async () =>
     }, 16000);
   }
   // GO : le S3 donne l'instant du zéro (horloge du C5). On passe en course « détectée par le S3 », comme avant,
-  // sans envoyer de départ ni d'OSD (c'est fait), ni de bip (OSD « GO » / buzzer du S3).
+  // sans envoyer de départ ni d'OSD (c'est fait). Le bip, lui, vient de l'appli.
   function ltS3OnStart(n, t0) {
+    ltS3State = 2;
     clearTimeout(ltS3StageTimer);
     document.getElementById('lt-race-stopstart').disabled = false;
     if (ltRaceRunning) return;
@@ -6472,6 +6470,7 @@ document.getElementById('btn-flash-start').addEventListener('click', async () =>
     ltStartRace();
   }
   function ltS3OnStop(n, dur) {
+    ltS3State = 0;
     clearTimeout(ltS3StageTimer);
     ltStopCountdown();   // annulée avant le bip
     document.getElementById('lt-race-stopstart').disabled = false;
@@ -6489,6 +6488,8 @@ document.getElementById('btn-flash-start').addEventListener('click', async () =>
     if (ltS3WantCfg) {
       ltS3WantCfg = false;
       ltS3SendConfig();
+      // Connexion depuis le Scanner : le C5 est peut-être resté sur les pilotes, on relance le balayage.
+      if (state === 0 && !document.getElementById('tab-laptimer').classList.contains('active')) ltEspSend('C5:OFF');
       ltEspSend('RACE:RESULTS?');
     }
     if (ltEspStopPending && state >= 1 && ltRaceS3) ltEspSend('RACE:STOP');
@@ -6921,6 +6922,18 @@ document.getElementById('btn-flash-start').addEventListener('click', async () =>
   }
 
   let ltStagingPending = false;   // départ en préparation : un 2e ordre (message radio répété) est ignoré, sinon 2 bips
+  let ltStagingTimers = [];
+  // L'interrupteur de la radio relâché avant le bip annule le départ, comme quand le S3 mène la course.
+  function ltCancelStaging() {
+    if (!ltStagingPending) return;
+    ltStagingTimers.forEach(clearTimeout);
+    ltStagingPending = false;
+    ltStopCountdown();
+    ltEspSend('LAP:STOP');   // au cas où le départ venait d'être envoyé au S3
+    ltPilots.slice(0, ltPilotCount).forEach(p => ltSendOSD(p, ''));
+    document.getElementById('lt-race-stopstart').disabled = false;
+    document.getElementById('lt-race-status').textContent = 'Arrêtée';
+  }
   function ltBeginStaging() {
     ltUnlockAudio();
     const btn = document.getElementById('lt-race-stopstart');
@@ -6936,12 +6949,14 @@ document.getElementById('btn-flash-start').addEventListener('click', async () =>
     const delay = LT_COUNTDOWN_S * 1000 + 1000 + Math.random() * 4000;
     const startAt = performance.now() + delay;
     // Le S3 reçoit le départ un peu avant le bip, avec l'instant exact du bip.
-    setTimeout(() => ltEspPreStart(startAt), Math.max(0, delay - LT_START_LEAD_MS));
-    setTimeout(() => {
-      ltStagingPending = false;
-      btn.disabled = false;
-      ltStartRace();
-    }, delay);
+    ltStagingTimers = [
+      setTimeout(() => ltEspPreStart(startAt), Math.max(0, delay - LT_START_LEAD_MS)),
+      setTimeout(() => {
+        ltStagingPending = false;
+        btn.disabled = false;
+        ltStartRace();
+      }, delay),
+    ];
   }
 
   // Garde l'écran allumé pendant la course (sinon le téléphone s'éteint
@@ -6981,7 +6996,7 @@ document.getElementById('btn-flash-start').addEventListener('click', async () =>
       ltSendOSD(p, `GO\n${ltRaceAnnounce}`);
     });
     ltRaceRunning = true;
-    if (!ltRaceS3) ltStartBeep();   // course du S3 : le départ est donné par l'OSD / le buzzer du S3
+    ltStartBeep();   // course du S3 comprise : le timer n'a pas de buzzer, c'est le téléphone qui bipe
     ltAcquireWakeLock();
     document.getElementById('lt-race-stopstart').textContent = '■ STOP';
     document.getElementById('lt-race-stopstart').classList.add('running');
