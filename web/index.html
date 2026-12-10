@@ -1877,8 +1877,9 @@ const PEAK_HOLD_MS = 3500;
 // ── Échelle Y (auto-scale) ──────────────────────────────
 // Le RX5808 sort 0–~1V → ADC 0–~200 typiquement.
 // L'auto-scale adapte l'axe Y aux valeurs réellement reçues.
-let scaleMin = 144, scaleMax = 365;        // valeurs cibles
-let dispMin  = 100, dispMax  = 250;        // valeurs affichées (lissées)
+const SCALE_DEF_MIN = 120, SCALE_DEF_MAX = 620;
+let scaleMin = SCALE_DEF_MIN, scaleMax = SCALE_DEF_MAX;  // valeurs cibles
+let dispMin  = SCALE_DEF_MIN, dispMax  = SCALE_DEF_MAX;  // valeurs affichées (lissées)
 const SCALE_MARGIN  = 20;                  // marge au-dessus du max
 const SCALE_SMOOTH  = 0.04;               // vitesse de lissage
 
@@ -2964,10 +2965,18 @@ function handleBoot(payload) {
     }
   }
 
-  // Restauration du scale sauvegardé
+  // Restauration du scale sauvegardé. La première fois, le scale par défaut
+  // remplace celui que le timer avait mémorisé avant.
+  let applyDefault = false;
+  try {
+    const key = 'dst_scale_def', def = SCALE_DEF_MIN + ',' + SCALE_DEF_MAX;
+    applyDefault = localStorage.getItem(key) !== def;
+    localStorage.setItem(key, def);
+  } catch (_) {}
   if (scaleMatch) {
-    const mn = parseInt(scaleMatch[1]);
-    const mx = parseInt(scaleMatch[2]);
+    const mn = applyDefault ? SCALE_DEF_MIN : parseInt(scaleMatch[1]);
+    const mx = applyDefault ? SCALE_DEF_MAX : parseInt(scaleMatch[2]);
+    if (applyDefault) sendScale(mn, mx);
     if (!isNaN(mn) && !isNaN(mx) && mx > mn) {
       autoScale = false;
       scaleMin = mn; scaleMax = mx;
@@ -6519,10 +6528,38 @@ document.getElementById('btn-flash-start').addEventListener('click', async () =>
   let ltC5LastMs = null;
   function ltRealActive() { return performance.now() - ltLastC5At < 1500; }
 
+  // À la connexion, c'est le timer qui a raison sur les canaux (la radio a pu les changer sans le téléphone) :
+  // on les lui demande (RACE:CFG?) avant de lui envoyer quoi que ce soit.
+  let ltChWait = null;     // attente de sa réponse ; null = l'appli peut envoyer ses réglages
+  let ltChFreqs = [];      // fréquence de chaque pilote selon le timer
+  function ltChAsk() {
+    clearTimeout(ltChWait);
+    ltChFreqs = [];
+    ltChWait = setTimeout(ltChDone, 1500);   // vieux firmware ou réponse perdue : on continue sans
+    ltEspSend('RACE:CFG?');
+  }
+  function ltChDone() {
+    if (!ltChWait) return;
+    clearTimeout(ltChWait); ltChWait = null;
+    const taken = [];
+    ltPilots.slice(0, ltPilotCount).forEach((p, i) => {
+      const f = ltChFreqs[i];
+      if (!f || f === p.channel || !LT_CHANNELS.some(c => c.value === f)) return;
+      p.channel = f; p.floor = null;
+      const sel = p.rowEl && p.rowEl.querySelector('select');
+      if (sel) sel.value = String(f);
+      const i48 = ltChannelIndex(f);
+      taken.push(`${p.name} ${i48 >= 0 ? vtxIndexLabel(i48) : f + ' MHz'}`);
+    });
+    if (taken.length) { ltSaveLastSettings(); setStatus('connected', `Canal repris du timer : ${taken.join(', ')}`); }
+    if (document.getElementById('tab-laptimer').classList.contains('active')) window.ltSyncC5();
+    else window.ltS3Probe();
+  }
+
   // Envoie au C5 les fréquences des pilotes affichés (une par slot, 0 = éteint).
   // Le C5 couvre 5180..5917 MHz : une fréquence hors plage est laissée éteinte.
   window.ltSyncC5 = function () {
-    if (typeof writer === 'undefined' || !writer) return;
+    if (typeof writer === 'undefined' || !writer || ltChWait) return;
     ltSyncSentAt = performance.now();
     const f = ltPilots.slice(0, ltPilotCount).map(p => (p.channel >= 5180 && p.channel <= 5917) ? p.channel : 0);
     while (f.length < 8) f.push(0);
@@ -6536,11 +6573,9 @@ document.getElementById('btn-flash-start').addEventListener('click', async () =>
   window.ltSyncC5IfActive = function () {
     if (document.getElementById('tab-laptimer').classList.contains('active')) window.ltSyncC5();
   };
-  // À la connexion : Laptimer ouvert → pilotes ; sinon on demande seulement au S3 où il en est.
-  window.ltOnConnected = function () {
-    if (document.getElementById('tab-laptimer').classList.contains('active')) window.ltSyncC5();
-    else window.ltS3Probe();
-  };
+  // À la connexion : on reprend les canaux du timer, puis, Laptimer ouvert → pilotes ; sinon on demande
+  // seulement au S3 où il en est (ltChDone).
+  window.ltOnConnected = ltChAsk;
   window.ltOnLaptimerHidden = function () {
     if (ltRaceRunning || ltStagingPending || ltS3State > 0) return;   // course en cours : le C5 reste sur les pilotes
     if (typeof writer !== 'undefined' && writer) writer.write('C5:OFF\n').catch(() => {});
@@ -6927,7 +6962,7 @@ document.getElementById('btn-flash-start').addEventListener('click', async () =>
   function ltS3Clean(t) { return String(t || '').replace(/[|\r\n]/g, ' ').trim(); }
   function ltS3SendConfig() {
     clearTimeout(ltS3SyncTimer); ltS3SyncTimer = null;
-    if (!ltEspLink() || !ltS3Cap) return;
+    if (!ltEspLink() || !ltS3Cap || ltChWait) return;
     const S = ltCurSettings(), act = ltActiveTrack();
     ltEspSend('RACE:N:' + ltPilotCount);
     for (let i = 0; i < 8; i++) {
@@ -7109,6 +7144,10 @@ document.getElementById('btn-flash-start').addEventListener('click', async () =>
         else if (f[2] === 'ERR') ltS3Err(f[3]);
         break;
       case 'R': case 'P': case 'Q': case 'REND': ltS3OnResult(f); break;
+      case 'C':                      // configuration mémorisée dans le S3 (réponse à RACE:CFG?)
+        if (f[2] === 'P') ltChFreqs[n(3)] = n(4);
+        else if (f[2] === 'END') ltChDone();
+        break;
       // H / L / F (hole shot, tour, vainqueur vus par le S3) : l'appli les recalcule elle-même à partir des passages.
     }
   };
