@@ -172,8 +172,8 @@ bool run(int mhz, Result* out, bool verbose) {
         ++shots;
         if (level > bestLevel) bestLevel = level;
         if (verbose)
-            hostlink::say("SHOT kind=%s level_dbm=%d db=%.1f gain=%d duty=%u period_us=%u corr=%u cv=%u clip=%u lo=%u hi=%u failed=%d us=%d\n",
-                          sig_name(k), level, db, gain, r.duty_pct, r.period_us, r.corr_pct, cv, clipPct, r.lo,
+            hostlink::say("SHOT kind=%s level_dbm=%d db=%.1f gain=%d duty=%u period_us=%u corr=%u corr10=%u smooth10=%u cv=%u clip=%u lo=%u hi=%u failed=%d us=%d\n",
+                          sig_name(k), level, db, gain, r.duty_pct, r.period_us, r.corr_pct, r.corr10_pct, r.smooth10_pct, cv, clipPct, r.lo,
                           r.hi, failed, (int)elapsed);
         if (verbose && r.bursty) {   // time from one burst to the next, to see the rhythm
             char gaps[400];
@@ -189,6 +189,13 @@ bool run(int mhz, Result* out, bool verbose) {
                 }
             hostlink::say("GAPS%s\n", listed ? gaps : " -");
         }
+        if (verbose)   // the raw envelope, 64 points a line (hex), to tune the rules on a PC
+            for (int i = 0; i < kPoints; i += 64) {
+                char hex[129];
+                for (int j = 0; j < 64; ++j) snprintf(hex + 2 * j, 3, "%02x", i + j < kPoints ? env[i + j] : 0);
+                hostlink::say("ENV %s\n", hex);
+                vTaskDelay(1);
+            }
         vTaskDelay(1);
     }
     free(raw);
