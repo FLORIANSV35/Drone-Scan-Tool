@@ -14,6 +14,14 @@ The 2.5 ms DJI frame figure comes from FPVDesktopWiFiReceiver / fpvDROID; no cod
 
 ## Use
 
+In the app, Scanner tab, **🔍 Type**:
+
+- **Manuel** (default): tap a signal on the graph, then **Identifier**.
+- **Auto**: tap or drag on the graph to set a threshold; every signal above it is identified in turn and re-checked
+  every 20 s.
+
+Underneath:
+
 - From the app side, to the S3: `C5:ID:5769` → `ID,5769,DJI,5,5,-56` (frequency, type, votes, shots, rough dBm).
   Refused (`BUSY`) while lap-timer pilots are active. Takes about half a second; the sweep waits.
 - Link command to the C5: `I,5769` → `i,5769,DJI,5,5,-56`.

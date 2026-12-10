@@ -391,6 +391,14 @@
     padding: 10px 14px;
   }
   .sc-quickbar-sep { width: 1px; align-self: stretch; background: var(--bd1); margin: 0 2px; }
+  /* Type de signal : « 🔍 Type » + Manuel / Auto */
+  #sc-id { display: flex; align-items: center; flex-shrink: 0; border: 1.5px solid var(--bd1); border-radius: var(--r); overflow: hidden; background: var(--sf2); }
+  #sc-id-label { padding: 0 10px; font-size: 12px; font-weight: 600; color: var(--tx2); }
+  .btn-idmode { height: 37px; padding: 0 11px; border: none; border-left: 1px solid var(--bd1); background: var(--sf2); color: var(--tx2); font-size: 12px; font-weight: 700; cursor: pointer; }
+  .btn-idmode.active { background: #dbeafe; color: #1e3a8a; }
+  #id-run { border-color: var(--acc); color: var(--acc); }
+  #id-run[hidden] { display: none; }
+  #cv { touch-action: none; }
   #dd-analyse-trigger.has-on { border-color: var(--acc); color: var(--acc); background: #eff6ff; }
 
   /* Menu déroulant : flotte sous le bouton, par-dessus le graphique */
@@ -1371,7 +1379,13 @@
         <button type="button" class="btn-avg" data-n="9">9</button>
       </div>
       <button id="btn-scale" class="btn-toggle">⇕ Auto</button>
-      <button id="btn-sigid" class="btn-toggle" title="Devine le type de chaque signal (analogique, HDZero, DJI…) d'après sa largeur et sa forme. Balayage 1 ou 2 MHz.">🔍 Type</button>
+      <!-- Type de signal, identifié par le récepteur C5 : Manuel (toucher le graphe) ou Auto (seuil) -->
+      <div id="sc-id" role="group" aria-label="Type de signal">
+        <span id="sc-id-label" title="Dit si un signal est analogique, HDZero ou DJI">🔍 Type</span>
+        <button type="button" class="btn-idmode active" data-mode="manual" title="Touche un signal sur le graphe, puis « Identifier »">Manuel</button>
+        <button type="button" class="btn-idmode" data-mode="auto" title="Règle un seuil sur le graphe : tout ce qui le dépasse est identifié">Auto</button>
+      </div>
+      <button type="button" id="id-run" class="btn-toggle" hidden>Identifier</button>
       <!-- Menu déroulant Filtres (bandes + analyse) -->
       <div id="sc-filters-dd">
         <button id="dd-analyse-trigger" class="btn-toggle" aria-expanded="false">⚗ Filtres ▾</button>
@@ -2382,6 +2396,8 @@ async function startReading() {
           }
         } else if (line.startsWith('DIAG:')) {
           handleDiag(line.slice(5));
+        } else if (line.startsWith('ID,')) {
+          idOnLine(line);   // type de signal identifié par le C5
         } else if (line.startsWith('R,')) {
           // Signal des pilotes mesuré par le C5 (voir ltOnC5Window dans le Laptimer)
           if (typeof window.ltOnC5Window === 'function') window.ltOnC5Window(line);
@@ -3438,6 +3454,7 @@ function draw() {
   drawXAxis(plotH, baseY);
   drawYAxis(plotH);
   drawRangeLines(plotH, baseY);
+  idDraw(plotH, baseY);
 
   requestAnimationFrame(draw);
 }
@@ -3719,134 +3736,249 @@ function drawGrid(plotW, plotH, baseY) {
 
 // ── Spectre ───────────────────────────────────────────────
 
-// ── Type de signal (analogique / HDZero / DJI) d'après la forme du spectre ───────────────────
-// Le C5 ne mesure que la puissance par fréquence : on déduit le type de la LARGEUR du signal et de la forme de son sommet
-// (plateau net pour du numérique OFDM, pic arrondi pour de la FM analogique). Les seuils viennent de valeurs nominales
-// (analogique ≈ 17–30 MHz en pic, HDZero ≈ 27 MHz, DJI 20/40/60 MHz) : ils sont PROVISOIRES, à régler sur des captures
-// réelles (voir SIGID_RULES). Fonction pure, testée sur PC (tests/sigid_test.js).
-// SIGID-BEGIN
-const SIGID_COUNTS_PER_DB = 16;            // comptes du C5 par dB
-const SIGID_RULES = {
-  calibrated: false,                       // passe à true quand les seuils sont réglés sur de vrais signaux
-  minProminenceDb: 12,                     // un pic doit dépasser le bruit de 12 dB pour être identifié
-  mergeMhz: 12,                            // deux pics plus proches sont un seul signal
-  flatMin: 0.55,                           // w3/w10 : au-dessus = sommet plat (numérique), en dessous = pic (FM)
-  analogW10: [8, 26],                      // largeur à -10 dB d'un signal analogique (MHz)
-  digital: [                               // largeur à -10 dB → type (sommet plat)
-    { max: 16, key: 'narrow', label: 'Numérique étroit (10 MHz)' },
-    { max: 23, key: 'dji20',  label: 'DJI / Walksnail 20 MHz' },
-    { max: 33, key: 'hdzero', label: 'HDZero' },
-    { max: 999, key: 'dji40', label: 'DJI 40/60 MHz' },
-  ],
+// ── Type de signal (analogique / HDZero / DJI), identifié par le récepteur C5 ──────────────
+// L'appli demande « C5:ID:<MHz> » au S3 ; le C5 écoute la fréquence environ une demi-seconde et répond
+// « ID,<MHz>,<type>,<votes>,<mesures>,<dBm> » (voir firmware/c5mk_ident/).
+//   · Manuel (par défaut) : toucher un signal sur le graphe, puis « Identifier ».
+//   · Auto : régler un seuil sur le graphe ; chaque signal qui le dépasse est identifié à son tour.
+// ID-BEGIN (logique sans écran, testée par firmware/tests/idmode_test.js)
+const ID_FMIN = 5180, ID_FMAX = 5917;           // limites du récepteur C5
+const ID_MERGE_MHZ = 15;                        // deux bosses plus proches : même émetteur
+const ID_RECHECK_MS = 20000, ID_RETRY_MS = 5000; // auto : revérifier un signal reconnu / retenter un signal pas reconnu
+const ID_KINDS = { ANALOG: 'Analogique', HDZERO: 'HDZero', DJI: 'DJI', NONE: 'Rien', OTHER: 'Autre', TOO_STRONG: 'Trop fort' };
+const ID_ERRORS = {
+  BUSY: 'Identification impossible pendant le chrono',
+  ERR_FREQ: 'Fréquence hors de portée du récepteur (5180–5917 MHz)',
+  NOREPLY: 'Le récepteur C5 ne répond pas : firmware sans identification ?',
+  ERR: 'Le récepteur C5 n’a pas pu mesurer',
 };
-function sigIdMedianStep(pts) {
-  const d = []; for (let i = 1; i < pts.length; i++) d.push(pts[i].freq - pts[i - 1].freq);
-  d.sort((a, b) => a - b); return d.length ? d[d.length >> 1] : 0;
+const idDecisive = (kind) => kind === 'ANALOG' || kind === 'HDZERO' || kind === 'DJI';
+
+// « ID,5769,DJI,5,5,-56 » ou « ID,5769,BUSY »
+function idParse(line) {
+  const f = line.split(',');
+  const freq = parseInt(f[1], 10);
+  if (f[0] !== 'ID' || !freq || !f[2]) return null;
+  if (ID_KINDS[f[2]] && f.length >= 6) return { freq, kind: f[2], votes: +f[3], shots: +f[4], dbm: +f[5] };
+  return { freq, error: ID_ERRORS[f[2]] ? f[2] : 'ERR' };
 }
-// pts : [{freq, v}] triés par fréquence (v en comptes du C5). Renvoie { step, floorDb, peaks:[…] } ou { tooCoarse:true }.
-function sigIdAnalyze(pts, rules) {
-  const R = rules || SIGID_RULES;
-  const out = { step: sigIdMedianStep(pts), floorDb: 0, peaks: [] };
-  if (pts.length < 8) return out;
-  if (out.step > 2.5) { out.tooCoarse = true; return out; }
-  const n = pts.length;
-  const raw = pts.map(p => p.v / SIGID_COUNTS_PER_DB);
-  const db = raw.map((x, i) => (raw[Math.max(0, i - 1)] + x + raw[Math.min(n - 1, i + 1)]) / 3);   // lissage sur 3 points
-  const sorted = db.slice().sort((a, b) => a - b);
-  const floor = sorted[Math.floor(n * 0.25)];
-  out.floorDb = floor;
-  const win = Math.max(1, Math.round(8 / out.step));
-  let cand = [];
-  for (let i = 0; i < n; i++) {
-    if (db[i] < floor + R.minProminenceDb) continue;
-    let isMax = true;
-    for (let j = Math.max(0, i - win); j <= Math.min(n - 1, i + win); j++) if (db[j] > db[i] || (db[j] === db[i] && j < i)) { isMax = false; break; }
-    if (isMax) cand.push(i);
+
+// pts : [{freq, v}]. Les signaux au-dessus du seuil : {lo, hi, peak, top, center}.
+function idRegions(pts, thr) {
+  const above = pts.filter(p => p.v >= thr && p.freq >= ID_FMIN && p.freq <= ID_FMAX).sort((a, b) => a.freq - b.freq);
+  const groups = [];
+  let g = null;
+  for (const p of above) {
+    if (!g || p.freq - g.hi > ID_MERGE_MHZ) { g = { lo: p.freq, hi: p.freq, peak: p.freq, top: p.v, sum: 0, weight: 0 }; groups.push(g); }
+    g.hi = p.freq;
+    if (p.v > g.top) { g.top = p.v; g.peak = p.freq; }
+    const w = p.v - thr + 1;
+    g.sum += p.freq * w; g.weight += w;
   }
-  // pics trop proches : on garde le plus fort
-  cand.sort((a, b) => db[b] - db[a]);
-  const keep = [];
-  cand.forEach(i => { if (keep.every(k => Math.abs(pts[k].freq - pts[i].freq) >= R.mergeMhz)) keep.push(i); });
-  keep.sort((a, b) => a - b);
-  keep.forEach(i => {
-    const pk = db[i];
-    const width = (drop) => {
-      const lvl = pk - drop; let overlap = false, clipped = false;
-      let l = pts[i].freq, r = pts[i].freq;
-      for (let j = i - 1; ; j--) {
-        if (j < 0) { clipped = true; l = pts[0].freq; break; }
-        if (db[j] < lvl) { l = pts[j].freq + (pts[j + 1].freq - pts[j].freq) * (lvl - db[j]) / (db[j + 1] - db[j]); break; }
-        if (j < i - 1 && db[j] > db[j + 1] + 1 && db[j + 1] < pk - 2) { overlap = true; l = pts[j + 1].freq; break; }   // un autre signal remonte
-      }
-      for (let j = i + 1; ; j++) {
-        if (j >= n) { clipped = true; r = pts[n - 1].freq; break; }
-        if (db[j] < lvl) { r = pts[j - 1].freq + (pts[j].freq - pts[j - 1].freq) * (db[j - 1] - lvl) / (db[j - 1] - db[j]); break; }
-        if (j > i + 1 && db[j] > db[j - 1] + 1 && db[j - 1] < pk - 2) { overlap = true; r = pts[j - 1].freq; break; }
-      }
-      return { w: r - l, overlap, clipped };
-    };
-    const a3 = width(3), a6 = width(6), a10 = width(10), a20 = width(20);
-    const pkInfo = {
-      freq: pts[i].freq, levelDb: pk - floor,
-      w3: a3.w, w6: a6.w, w10: a10.w, w20: a20.w,
-      flat: a10.w > 0 ? a3.w / a10.w : 0,
-      overlap: a10.overlap || a6.overlap, clipped: a10.clipped,
-    };
-    pkInfo.type = sigIdClassify(pkInfo, R);
-    out.peaks.push(pkInfo);
-  });
-  return out;
+  // Un signal large (numérique) se mesure au milieu, un signal étroit sur sa pointe.
+  return groups.map(r => ({ lo: r.lo, hi: r.hi, peak: r.peak, top: r.top, center: r.hi - r.lo >= 12 ? Math.round(r.sum / r.weight) : r.peak }));
 }
-function sigIdClassify(f, R) {
-  const q = R.calibrated ? '' : ' ?';
-  if (f.clipped) return { key: 'edge', label: 'Signal en bord de plage' };
-  if (f.overlap) return { key: 'overlap', label: 'Signaux qui se recouvrent' };
-  if (f.levelDb < 18) return { key: 'weak', label: 'Trop faible pour identifier' };
-  if (f.flat < R.flatMin) {
-    if (f.w10 >= R.analogW10[0] && f.w10 <= R.analogW10[1]) return { key: 'analog', label: 'Analogique' + q };
-    return { key: 'unknown', label: 'Inconnu' };
+
+const idNear = (region, freq) => freq >= region.lo - 8 && freq <= region.hi + 8;
+
+// Prochain signal à identifier : d'abord ceux jamais mesurés (le plus fort en tête), puis les plus anciens.
+function idNext(regions, results, now) {
+  let best = null, bestKnown = null;
+  for (const r of regions) {
+    const known = results.find(x => idNear(r, x.freq)) || null;
+    if (known && now - known.at < (idDecisive(known.kind) ? ID_RECHECK_MS : ID_RETRY_MS)) continue;
+    const better = !best || (!known && (bestKnown || r.top > best.top)) || (known && bestKnown && known.at < bestKnown.at);
+    if (better) { best = r; bestKnown = known; }
   }
-  for (const d of R.digital) if (f.w10 < d.max) return { key: d.key, label: d.label + q };
-  return { key: 'unknown', label: 'Inconnu' };
+  if (!best) return null;
+  // Pas reconnu au milieu la dernière fois : on essaie la pointe, et inversement.
+  const retryElsewhere = bestKnown && !idDecisive(bestKnown.kind) && bestKnown.freq === best.center;
+  return { region: best, freq: retryElsewhere ? best.peak : best.center };
 }
-// SIGID-END
-let sigIdOn = false, sigIdRes = null, sigIdAt = 0;
-try { sigIdOn = localStorage.getItem('dst_sigid') === '1'; } catch (_) {}
-function sigIdRefresh() {
-  if (!sigIdOn) { sigIdRes = null; return; }
+
+// Range une réponse. En auto, un signal déjà reconnu ne change pas d'avis sur une seule mesure ratée.
+function idStore(results, reply, region, now) {
+  const span = region || { lo: reply.freq, hi: reply.freq };
+  const old = results.find(x => idNear(span, x.freq));
+  const rest = results.filter(x => !idNear(span, x.freq));
+  if (region && old && idDecisive(old.kind) && !idDecisive(reply.kind) && old.misses < 2)
+    return [...rest, { ...old, at: now, seen: now, misses: old.misses + 1 }];
+  return [...rest, { ...reply, at: now, seen: now, misses: 0 }];
+}
+// ID-END
+
+let idMode = 'manual';
+let idSel = null;                  // fréquence pointée (manuel)
+let idResults = [];                // réponses affichées sur le graphe
+let idPending = null;              // demande en cours : {freq, region, at}
+let idQuietUntil = 0;              // auto : pause entre deux demandes, pour que le balayage avance
+let idMsg = '', idMsgUntil = 0;
+let idDragging = false;
+let idThr = null;                  // seuil du mode auto, en comptes RSSI
+try { const v = parseInt(localStorage.getItem('dst_id_thr'), 10); if (v > 0) idThr = v; } catch (_) {}
+const idHold = new Map();          // fréquence → maximum des dernières secondes (un signal en salves ne clignote pas)
+
+function idSay(msg) { idMsg = msg; idMsgUntil = performance.now() + 5000; }
+
+function idUpdateButton() {
+  const b = document.getElementById('id-run');
+  b.hidden = idMode !== 'manual' || idSel === null;
+  b.disabled = !!idPending;
+  b.textContent = idPending ? 'Écoute…' : `Identifier ${idSel} MHz`;
+}
+
+function idAsk(freq, region) {
+  if (!writer) { idSay('Connecte d’abord le timer'); return; }
+  if (idPending) return;
+  idPending = { freq, region: region || null, at: performance.now() };
+  writer.write(`C5:ID:${freq}\n`).catch(() => {});
+  idUpdateButton();
+}
+
+function idOnLine(line) {
+  const r = idParse(line);
+  if (!r || !idPending || r.freq !== idPending.freq) return;
   const now = performance.now();
-  if (now - sigIdAt < 600) return;
-  sigIdAt = now;
-  sigIdRes = sigIdAnalyze(data.map(d => ({ freq: d.freq, v: d.cur })));
+  const { region } = idPending;
+  idPending = null;
+  if (r.error) { idSay(ID_ERRORS[r.error]); idQuietUntil = now + 5000; }
+  else { idResults = idStore(idResults, r, region, now); idMsg = ''; idQuietUntil = now + 1200; }
+  idUpdateButton();
 }
-function drawSigId() {
-  if (!sigIdOn || focusMode) return;
+
+// Seuil proposé la première fois : 10 dB (160 comptes) au-dessus du bruit de fond.
+function idDefaultThr() {
+  if (data.length < 5) return null;
+  const v = data.map(d => d.cur).sort((a, b) => a - b);
+  return v[Math.floor(v.length / 2)] + 160;
+}
+
+function idScannerVisible() {
+  return !document.hidden && document.getElementById('tab-scanner').classList.contains('active')
+    && document.getElementById('scanview-spectre').classList.contains('active');
+}
+
+function idTick() {
+  const now = performance.now();
+  if (idPending && now - idPending.at > 4000) {
+    idPending = null; idQuietUntil = now + 5000;
+    idSay('Pas de réponse : le firmware du timer est-il à jour ?');
+    idUpdateButton();
+  }
+  if (idMode !== 'auto') return;
+  for (const d of data) {
+    const h = idHold.get(d.freq);
+    if (!h || d.cur >= h.v || now - h.at > 4000) idHold.set(d.freq, { v: d.cur, at: now });
+  }
+  if (idThr === null) idThr = idDefaultThr();
+  if (idThr === null || idDragging) return;
+  const regions = idRegions(data.map(d => ({ freq: d.freq, v: idHold.get(d.freq).v })), idThr);
+  for (const x of idResults) if (regions.some(g => idNear(g, x.freq))) x.seen = now;
+  idResults = idResults.filter(x => now - x.seen < 6000);   // signal disparu : son étiquette aussi
+  if (!writer || idPending || now < idQuietUntil || !idScannerVisible()) return;
+  const next = idNext(regions, idResults, now);
+  if (next) idAsk(next.freq, next.region);
+}
+setInterval(idTick, 500);
+
+function idPointer(e) {
+  const rect = cv.getBoundingClientRect();
+  return { x: (e.clientX - rect.left) * (cv.width / rect.width), y: (e.clientY - rect.top) * (cv.height / rect.height) };
+}
+
+function idSetThr(y) {
+  const plotH = cv.height - PAD.top - PAD.bottom;
+  const yy = Math.max(PAD.top, Math.min(PAD.top + plotH, y));
+  idThr = Math.round(dispMin + (PAD.top + plotH - yy) / plotH * (dispMax - dispMin));
+}
+
+// Fréquence touchée, calée sur le point le plus fort à ±6 MHz (un doigt n'est pas précis au MHz).
+function idSelect(x) {
+  const f = dispFMin + (x - PAD.left) / (cv.width - PAD.left - PAD.right) * (dispFMax - dispFMin);
+  let best = null;
+  for (const d of data) if (Math.abs(d.freq - f) <= 6 && (!best || d.cur > best.cur)) best = d;
+  idSel = Math.max(ID_FMIN, Math.min(ID_FMAX, best ? best.freq : Math.round(f)));
+  idUpdateButton();
+}
+
+cv.addEventListener('pointerdown', (e) => {
+  const { x, y } = idPointer(e);
+  if (!data.length || x < PAD.left || x > cv.width - PAD.right || y < PAD.top || y > cv.height - PAD.bottom) return;
+  if (idMode === 'auto') { idDragging = true; cv.setPointerCapture(e.pointerId); idSetThr(y); }
+  else idSelect(x);
+});
+cv.addEventListener('pointermove', (e) => { if (idDragging) idSetThr(idPointer(e).y); });
+function idEndDrag() {
+  if (!idDragging) return;
+  idDragging = false; idQuietUntil = 0;
+  try { localStorage.setItem('dst_id_thr', String(idThr)); } catch (_) {}
+}
+cv.addEventListener('pointerup', idEndDrag);
+cv.addEventListener('pointercancel', idEndDrag);
+
+document.querySelectorAll('.btn-idmode').forEach(b => b.addEventListener('click', () => {
+  if (b.dataset.mode === idMode) return;
+  idMode = b.dataset.mode;
+  document.querySelectorAll('.btn-idmode').forEach(x => x.classList.toggle('active', x === b));
+  idResults = []; idSel = null; idMsg = ''; idQuietUntil = 0; idHold.clear();
+  if (idMode === 'auto') idSay('Touche ou glisse sur le graphe pour régler le seuil');
+  idUpdateButton();
+}));
+document.getElementById('id-run').addEventListener('click', () => { if (idSel !== null) idAsk(idSel, null); });
+// Le bouton « Identifier » peut faire passer la barre sur deux lignes : le graphe se redimensionne.
+if (window.ResizeObserver) new ResizeObserver(resize).observe(document.getElementById('wrap'));
+
+const ID_COLORS = { DJI: '#1d4ed8', HDZERO: '#7c3aed', ANALOG: '#c2410c', WAIT: '#374151' };
+
+function idDraw(plotH, baseY) {
+  const left = PAD.left, right = cv.width - PAD.right;
   ctx.save();
-  ctx.font = 'bold 11px Courier New'; ctx.textAlign = 'center';
-  if (sigIdRes && sigIdRes.tooCoarse) {
-    ctx.fillStyle = daylight ? '#a05000' : '#ffb347'; ctx.textAlign = 'left';
-    ctx.fillText('🔍 Type de signal : passe le balayage en 1 ou 2 MHz', PAD.left + 8, PAD.top + 16);
-  } else if (sigIdRes) {
-    sigIdRes.peaks.forEach(pk => {
-      const d = dataMap.get(pk.freq); if (!d) return;
-      const x = f2x(pk.freq), y = r2y(d.disp);
-      const known = ['analog', 'hdzero', 'dji20', 'dji40', 'narrow'].includes(pk.type.key);
-      ctx.fillStyle = known ? (daylight ? '#0a4aa0' : '#7fd0ff') : (daylight ? '#666' : '#9a9ab8');
-      ctx.fillText(pk.type.label, x, Math.max(PAD.top + 12, y - 26));
-      ctx.font = '9px Courier New';
-      ctx.fillText(`${pk.freq} · ${pk.w10.toFixed(0)} MHz à −10 dB`, x, Math.max(PAD.top + 24, y - 14));
-      ctx.font = 'bold 11px Courier New';
-    });
+  if (idMode === 'auto' && idThr !== null) {
+    const y = Math.max(PAD.top + 16, Math.min(baseY - 2, r2y(idThr)));   // reste visible si l'échelle se resserre
+    ctx.strokeStyle = ctx.fillStyle = daylight ? '#c2410c' : '#fb923c';
+    ctx.lineWidth = 2; ctx.setLineDash([8, 5]);
+    ctx.beginPath(); ctx.moveTo(left, y); ctx.lineTo(right, y); ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.font = 'bold 11px Courier New'; ctx.textAlign = 'right';
+    ctx.fillText('⇕ seuil', right - 4, y - 5);
+  }
+  if (idMode === 'manual' && idSel !== null) {
+    const x = f2x(idSel);
+    ctx.strokeStyle = daylight ? '#0a4aa0' : '#7fd0ff';
+    ctx.lineWidth = 1.5; ctx.setLineDash([6, 4]);
+    ctx.beginPath(); ctx.moveTo(x, PAD.top); ctx.lineTo(x, baseY); ctx.stroke();
+    ctx.setLineDash([]);
+  }
+  const tags = idResults.filter(r => !idPending || r.freq !== idPending.freq)
+    .map(r => ({ freq: r.freq, text: ID_KINDS[r.kind], color: ID_COLORS[r.kind] }));
+  if (idPending) tags.push({ freq: idPending.freq, text: '…', color: ID_COLORS.WAIT });
+  tags.sort((a, b) => a.freq - b.freq);
+  let lastRight = -Infinity, raised = false;
+  ctx.textAlign = 'center';
+  for (const t of tags) {
+    const px = f2x(t.freq);
+    if (px < left || px > right) continue;
+    const d = dataMap.get(t.freq) || data.reduce((a, b) => (!a || Math.abs(b.freq - t.freq) < Math.abs(a.freq - t.freq)) ? b : a, null);
+    ctx.font = 'bold 13px Courier New';
+    const w = Math.max(ctx.measureText(t.text).width, 52) + 12;
+    const x = Math.max(left + 2, Math.min(right - w - 2, px - w / 2));
+    raised = x < lastRight + 4 && !raised;             // étiquettes trop proches : une sur deux plus haut
+    lastRight = x + w;
+    const y = Math.max(PAD.top + 4, (d ? r2y(d.disp) : baseY - plotH / 2) - 42 - (raised ? 36 : 0));
+    ctx.fillStyle = t.color || '#6b7280';
+    ctx.fillRect(x, y, w, 31);
+    ctx.fillStyle = '#fff';
+    ctx.fillText(t.text, x + w / 2, y + 14);
+    ctx.font = '9px Courier New';
+    ctx.fillText(`${t.freq} MHz`, x + w / 2, y + 26);
+  }
+  if (idMsg && performance.now() < idMsgUntil) {
+    ctx.font = 'bold 11px Courier New'; ctx.textAlign = 'left';
+    ctx.fillStyle = daylight ? '#9a3412' : '#ffb347';
+    ctx.fillText(idMsg, left + 8, PAD.top + 28);
   }
   ctx.restore();
 }
-document.getElementById('btn-sigid').classList.toggle('on', sigIdOn);
-document.getElementById('btn-sigid').addEventListener('click', () => {
-  sigIdOn = !sigIdOn; sigIdAt = 0;
-  try { localStorage.setItem('dst_sigid', sigIdOn ? '1' : '0'); } catch (_) {}
-  document.getElementById('btn-sigid').classList.toggle('on', sigIdOn);
-  sigIdRefresh();
-});
 
 function drawSpectrum(plotH, baseY) {
   if (focusMode) { drawFocusBars(plotH, baseY); return; }
@@ -3861,7 +3993,6 @@ function drawSpectrum(plotH, baseY) {
   ctx.shadowColor = daylight ? '#008844' : '#00ff88'; ctx.shadowBlur = daylight ? 0 : 6;
   ctx.stroke();
   ctx.restore();
-  sigIdRefresh(); drawSigId();
 
   // Points de canaux connus (visibles si peu de points, ou si canal de bande visible)
   for (const d of data) {
